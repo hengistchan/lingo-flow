@@ -11,7 +11,7 @@ import {
   type MessageKey,
 } from '../../src/core/shared'
 import type { AppSettings, CacheStats, UiLocale } from '../../src/core/types'
-import { hasRuntimeApi } from '../../src/provider-access'
+import { getProviderEndpoint, hasRuntimeApi, requestProviderOriginAccess } from '../../src/provider-access'
 import LfButton from '../../src/ui/LfButton.vue'
 import LfFormField from '../../src/ui/LfFormField.vue'
 import LfNavItem from '../../src/ui/LfNavItem.vue'
@@ -130,6 +130,13 @@ async function saveSettings(): Promise<void> {
   try {
     const normalized = migrateSettings(draft.value)
     if (hasRuntimeApi()) {
+      for (const providerId of [normalized.defaultProviderId, normalized.fallbackProviderId]) {
+        const provider = providerId ? normalized.providers[providerId] : undefined
+        const endpoint = provider ? getProviderEndpoint(provider) : ''
+        if (endpoint) {
+          await requestProviderOriginAccess(endpoint).catch(() => false)
+        }
+      }
       const saved = await sendChromeMessage<AppSettings>({
         type: 'settings/save',
         payload: { settings: normalized },

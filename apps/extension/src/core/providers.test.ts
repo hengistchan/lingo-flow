@@ -5,6 +5,7 @@ import {
   parseTranslatedArray,
   testProviderConnection,
 } from './providers'
+import { isProviderConfigured, restoreInlineTokens } from './shared'
 import type { ProviderConfig, TranslationTask } from './types'
 
 function makeTask(overrides: Partial<TranslationTask> = {}): TranslationTask {
@@ -108,5 +109,39 @@ describe('providers', () => {
     })
     expect(res.ok).toBe(false)
     expect(res.messageCode).toBe('provider_not_configured')
+  })
+
+  it('restores multi-digit inline tokens and preserves special $ replacement sequences', () => {
+    const tokens = Array.from({ length: 12 }, (_, idx) => ({
+      id: `⟦LF:${idx}⟧`,
+      type: 'code' as const,
+      text: idx === 1 ? '$& $1 $$' : `tok_${idx}`,
+    }))
+    const restored = restoreInlineTokens('A ⟦LF:1⟧ B ⟦LF:10⟧ C LF:11 D', tokens)
+    expect(restored).toBe('A $& $1 $$ B tok_10 C tok_11 D')
+  })
+
+  it('allows empty apiKey for custom/localhost OpenAI-compatible providers and omits Authorization header', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: '["本地翻译"]' } }],
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const localConfig: ProviderConfig = {
+      id: 'custom-ollama',
+      presetId: 'openai-compatible',
+      name: 'Local Ollama',
+      values: { baseUrl: 'http://localhost:11434/v1', apiKey: '', model: 'qwen3' },
+    }
+    expect(isProviderConfigured(localConfig)).toBe(true)
+
+    const provider = new OpenAICompatibleProvider(localConfig)
+    const [result] = await provider.translateBatch([makeTask({ providerId: 'custom-ollama' })])
+    expect(result.status).toBe('success')
+    const sentHeaders = fetchMock.mock.calls[0][1].headers as Record<string, string>
+    expect(sentHeaders.Authorization).toBeUndefined()
   })
 })

@@ -36,6 +36,8 @@ export class PageTranslationController {
   private statusValue: PageTranslationStatusValue = 'idle'
   private sessionId: string | undefined
   private sessionSeq = 0
+  private runEpoch = 0
+  private suppressMutations = false
   private activeAbort: AbortController | null = null
   private activeRunPromise: Promise<PageTranslationStatus> | null = null
 
@@ -68,9 +70,6 @@ export class PageTranslationController {
       onStop: () => {
         void this.cancelTranslation()
       },
-      onClear: () => {
-        void this.clear()
-      },
     })
   }
 
@@ -87,6 +86,7 @@ export class PageTranslationController {
   }
 
   getContext(): { sourceLang?: string; targetLang?: string } {
+    if (this.statusValue === 'idle') return {}
     return { targetLang: this.targetLang }
   }
 
@@ -112,7 +112,11 @@ export class PageTranslationController {
   }
 
   async startTranslation(options: TranslatePageOptions = {}): Promise<PageTranslationStatus> {
+    const epoch = ++this.runEpoch
     const settings = await this.fetchRuntimeSettings()
+    if (epoch !== this.runEpoch) {
+      return this.getStatus()
+    }
     const url = this.doc.location?.href ?? ''
     const domain = getDomain(url)
     this.excluded = isDomainExcluded(domain, settings.excludedDomains)
@@ -131,7 +135,7 @@ export class PageTranslationController {
 
     // Cancel any previous running session before starting a new one
     if (this.activeAbort) {
-      await this.cancelTranslationInternal(false)
+      await this.cancelTranslationInternal(false, false)
     }
 
     const sessionId = this.nextSessionId()
@@ -181,9 +185,13 @@ export class PageTranslationController {
       return this.getStatus()
     }
 
+    const epoch = ++this.runEpoch
     const settings = await this.fetchRuntimeSettings()
+    if (epoch !== this.runEpoch) {
+      return this.getStatus()
+    }
     if (this.activeAbort) {
-      await this.cancelTranslationInternal(false)
+      await this.cancelTranslationInternal(false, false)
     }
 
     const sessionId = this.nextSessionId()
@@ -221,7 +229,14 @@ export class PageTranslationController {
 
   setDisplayMode(mode: PageDisplayMode): PageTranslationStatus {
     this.displayMode = mode
-    this.renderer.setDisplayMode(mode)
+    this.suppressMutations = true
+    try {
+      this.renderer.setDisplayMode(mode)
+    } finally {
+      queueMicrotask(() => {
+        this.suppressMutations = false
+      })
+    }
     this.syncPill()
     return this.getStatus()
   }
@@ -234,8 +249,9 @@ export class PageTranslationController {
   }
 
   async clear(): Promise<PageTranslationStatus> {
+    this.runEpoch += 1
     if (this.activeAbort) {
-      await this.cancelTranslationInternal(false)
+      await this.cancelTranslationInternal(false, false)
     }
     this.stopDynamicObserver()
     this.dynamicEnabled = false
@@ -252,7 +268,13 @@ export class PageTranslationController {
     return this.getStatus()
   }
 
-  private async cancelTranslationInternal(markCancelled: boolean): Promise<PageTranslationStatus> {
+  private async cancelTranslationInternal(
+    markCancelled: boolean,
+    advanceEpoch = true,
+  ): Promise<PageTranslationStatus> {
+    if (advanceEpoch) {
+      this.runEpoch += 1
+    }
     const cancellingSessionId = this.sessionId
     if (this.activeAbort) {
       this.activeAbort.abort()
@@ -473,11 +495,25 @@ export class PageTranslationController {
     if (this.mutationObserver || !this.doc.body) return
 
     this.mutationObserver = new MutationObserver(mutations => {
+      const currentUrl = this.doc.location?.href ?? ''
+      if (currentUrl && currentUrl !== this.lastUrl) {
+        this.handleRouteChange()
+        return
+      }
+      if (this.suppressMutations) return
+
       const hasExternalMutation = mutations.some(mutation => {
         if (mutation.target instanceof HTMLElement && isGeneratedByLingoFlow(mutation.target)) {
           return false
         }
         if (mutation.type === 'attributes') {
+          if (
+            mutation.target instanceof HTMLElement &&
+            mutation.attributeName === 'style' &&
+            mutation.target.hasAttribute('data-lingoflow-source-hidden')
+          ) {
+            return false
+          }
           return true
         }
         return Array.from(mutation.addedNodes).some(
@@ -509,15 +545,25 @@ export class PageTranslationController {
     this.mutationObserver = null
   }
 
+  private canContinueDynamic(epoch: number): boolean {
+    return (
+      epoch === this.runEpoch &&
+      this.dynamicEnabled &&
+      this.statusValue !== 'idle' &&
+      this.statusValue !== 'cancelled' &&
+      !this.activeAbort
+    )
+  }
+
   private async translateNewlyRevealedBlocks(): Promise<void> {
-    if (!this.dynamicEnabled || this.statusValue === 'idle' || this.statusValue === 'cancelled') {
-      return
-    }
-    if (this.activeAbort) return
+    const epoch = this.runEpoch
+    if (!this.canContinueDynamic(epoch)) return
 
     const url = this.doc.location?.href ?? ''
     const rule = matchBuiltInSiteRule(url)
     const settings = await this.fetchRuntimeSettings()
+    if (!this.canContinueDynamic(epoch)) return
+
     const extracted = await extractBlocks(this.doc, {
       ruleId: rule?.id ?? 'generic',
       contentRootSelectors: rule?.contentRoots,
@@ -525,6 +571,8 @@ export class PageTranslationController {
       translatableSelectors: rule?.translatableSelectors,
       translationPosition: settings.translationPosition,
     })
+
+    if (!this.canContinueDynamic(epoch)) return
 
     const fresh = extracted.filter(entry => !this.blocks.has(entry.block.id))
     if (fresh.length === 0) return
@@ -537,16 +585,25 @@ export class PageTranslationController {
     const abortController = new AbortController()
     this.sessionId = sessionId
     this.activeAbort = abortController
-    await this.executeBlocks(fresh, sessionId, abortController.signal, settings, this.targetLang)
+    this.statusValue = 'translating'
+    this.syncPill()
+
+    const runPromise = this.executeBlocks(fresh, sessionId, abortController.signal, settings, this.targetLang)
+    this.activeRunPromise = runPromise
+    try {
+      await runPromise
+    } finally {
+      if (this.activeRunPromise === runPromise) {
+        this.activeRunPromise = null
+      }
+    }
   }
 
   private readonly handleRouteChange = (): void => {
     const nextUrl = this.doc.location?.href ?? ''
     if (nextUrl === this.lastUrl) return
     this.lastUrl = nextUrl
-    if (this.activeAbort) {
-      void this.cancelTranslationInternal(false)
-    }
+    void this.clear()
   }
 
   private syncPill(): void {

@@ -1,4 +1,4 @@
-import { isProviderConfigured, NORMALIZE_VERSION, resolveSupportedLanguage } from './shared'
+import { getTargetLanguageOptions, isProviderConfigured, NORMALIZE_VERSION, resolveSupportedLanguage } from './shared'
 import type {
   AppSettings,
   PageDisplayMode,
@@ -89,14 +89,44 @@ export function isDomainExcluded(domain: string, excludedDomains: string[]): boo
   })
 }
 
+type LegacySettingsShape = Partial<AppSettings> & {
+  interfaceLocale?: unknown
+  maxCacheItems?: unknown
+  renderMode?: unknown
+}
+
+function resolveTargetLanguage(code: unknown, fallback: string): string {
+  if (typeof code !== 'string') return fallback
+  const resolved = resolveSupportedLanguage(code, fallback)
+  const validTargets = new Set(getTargetLanguageOptions().map(option => option.code))
+  return validTargets.has(resolved) ? resolved : fallback
+}
+
+function resolveLegacyDisplayMode(rawDisplayMode: unknown, rawRenderMode: unknown): PageDisplayMode {
+  if (isDisplayMode(rawDisplayMode)) return rawDisplayMode
+  if (rawRenderMode === 'replace' || rawRenderMode === 'translation-only') return 'translation-only'
+  if (rawRenderMode === 'original') return 'original'
+  if (rawRenderMode === 'bilingual') return 'bilingual'
+  return DEFAULT_SETTINGS.displayMode
+}
+
 export function migrateSettings(raw: unknown): AppSettings {
-  const input = (raw && typeof raw === 'object' ? raw : {}) as Partial<AppSettings>
+  const input = (raw && typeof raw === 'object' ? raw : {}) as LegacySettingsShape
   const defaults = createDefaultProviders()
   const mergedProviders: Record<string, ProviderConfig> = {}
 
-  const rawProviders = input.providers && typeof input.providers === 'object' ? input.providers : {}
+  const rawProviders = (
+    input.providers && typeof input.providers === 'object' ? input.providers : {}
+  ) as Record<string, Record<string, unknown>>
+
+  const legacyFlatIds = new Set<string>()
+  const rawAzure = rawProviders.azure
+  const rawOpenAi = rawProviders.openai
+  const isV1Flat = (entry: Record<string, unknown> | undefined): entry is Record<string, unknown> =>
+    Boolean(entry && typeof entry === 'object' && !('values' in entry))
+
   for (const [id, preset] of Object.entries(defaults)) {
-    const existing = rawProviders[id]
+    const existing = rawProviders[id] as Partial<ProviderConfig> | undefined
     mergedProviders[id] = existing
       ? {
           id,
@@ -107,8 +137,36 @@ export function migrateSettings(raw: unknown): AppSettings {
       : { ...preset, values: { ...preset.values } }
   }
 
-  for (const [id, config] of Object.entries(rawProviders)) {
-    if (id in mergedProviders || !config || typeof config !== 'object') continue
+  if (isV1Flat(rawAzure)) {
+    legacyFlatIds.add('azure')
+    mergedProviders['azure-translator'] = {
+      ...mergedProviders['azure-translator'],
+      values: {
+        ...mergedProviders['azure-translator'].values,
+        ...(typeof rawAzure.endpoint === 'string' ? { endpoint: rawAzure.endpoint } : {}),
+        ...(typeof rawAzure.key === 'string' ? { key: rawAzure.key } : {}),
+        ...(typeof rawAzure.region === 'string' ? { region: rawAzure.region } : {}),
+      },
+    }
+  }
+  if (isV1Flat(rawOpenAi)) {
+    legacyFlatIds.add('openai')
+    mergedProviders['openai-compatible'] = {
+      ...mergedProviders['openai-compatible'],
+      values: {
+        ...mergedProviders['openai-compatible'].values,
+        ...(typeof rawOpenAi.baseUrl === 'string' ? { baseUrl: rawOpenAi.baseUrl } : {}),
+        ...(typeof rawOpenAi.apiKey === 'string' ? { apiKey: rawOpenAi.apiKey } : {}),
+        ...(typeof rawOpenAi.model === 'string' ? { model: rawOpenAi.model } : {}),
+      },
+    }
+  }
+
+  for (const [id, rawConfig] of Object.entries(rawProviders)) {
+    if (id in mergedProviders || legacyFlatIds.has(id) || !rawConfig || typeof rawConfig !== 'object') {
+      continue
+    }
+    const config = rawConfig as Partial<ProviderConfig>
     mergedProviders[id] = {
       id,
       presetId: config.presetId || 'openai-compatible',
@@ -117,32 +175,49 @@ export function migrateSettings(raw: unknown): AppSettings {
     }
   }
 
+  const mappedDefaultProvider =
+    input.defaultProviderId === 'azure'
+      ? 'azure-translator'
+      : input.defaultProviderId === 'openai'
+        ? 'openai-compatible'
+        : input.defaultProviderId
+
   const defaultProviderId =
-    input.defaultProviderId && input.defaultProviderId in mergedProviders
-      ? input.defaultProviderId
+    mappedDefaultProvider && mappedDefaultProvider in mergedProviders
+      ? mappedDefaultProvider
       : DEFAULT_SETTINGS.defaultProviderId
 
+  const mappedFallbackProvider =
+    input.fallbackProviderId === 'azure'
+      ? 'azure-translator'
+      : input.fallbackProviderId === 'openai'
+        ? 'openai-compatible'
+        : input.fallbackProviderId
+
   const fallbackProviderId =
-    input.fallbackProviderId &&
-    input.fallbackProviderId !== defaultProviderId &&
-    input.fallbackProviderId in mergedProviders
-      ? input.fallbackProviderId
+    mappedFallbackProvider &&
+    mappedFallbackProvider !== defaultProviderId &&
+    mappedFallbackProvider in mergedProviders
+      ? mappedFallbackProvider
       : ''
 
   const excludedDomains = Array.isArray(input.excludedDomains)
     ? [...new Set(input.excludedDomains.map(normalizeDomain).filter(Boolean))]
     : []
 
+  const rawUiLanguage = input.uiLanguage ?? input.interfaceLocale
+  const rawCacheMax = input.cacheMaxEntries ?? input.maxCacheItems
+
   return {
     version: CURRENT_SETTINGS_VERSION,
-    uiLanguage: isUiLanguage(input.uiLanguage) ? input.uiLanguage : DEFAULT_SETTINGS.uiLanguage,
+    uiLanguage: isUiLanguage(rawUiLanguage) ? rawUiLanguage : DEFAULT_SETTINGS.uiLanguage,
     uiTheme: isUiTheme(input.uiTheme) ? input.uiTheme : DEFAULT_SETTINGS.uiTheme,
     sourceLang: resolveSupportedLanguage(input.sourceLang ?? 'auto', 'auto'),
-    targetLang: resolveSupportedLanguage(input.targetLang ?? 'zh-Hans', 'zh-Hans'),
+    targetLang: resolveTargetLanguage(input.targetLang ?? 'zh-Hans', 'zh-Hans'),
     defaultProviderId,
     fallbackProviderId,
     providers: mergedProviders,
-    displayMode: isDisplayMode(input.displayMode) ? input.displayMode : DEFAULT_SETTINGS.displayMode,
+    displayMode: resolveLegacyDisplayMode(input.displayMode, input.renderMode),
     translationPosition: isTranslationPosition(input.translationPosition)
       ? input.translationPosition
       : DEFAULT_SETTINGS.translationPosition,
@@ -157,7 +232,7 @@ export function migrateSettings(raw: unknown): AppSettings {
     cacheEnabled:
       typeof input.cacheEnabled === 'boolean' ? input.cacheEnabled : DEFAULT_SETTINGS.cacheEnabled,
     cacheMaxEntries: clampInteger(
-      input.cacheMaxEntries,
+      rawCacheMax,
       100,
       500000,
       DEFAULT_SETTINGS.cacheMaxEntries,

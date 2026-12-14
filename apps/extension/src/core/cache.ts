@@ -42,32 +42,40 @@ export class TranslationCache {
   }
 
   async get(cacheKey: string): Promise<CacheEntry | undefined> {
-    const entry = await this.db.translations.get(cacheKey)
-    if (!entry) return undefined
+    try {
+      const entry = await this.db.translations.get(cacheKey)
+      if (!entry) return undefined
 
-    const now = Date.now()
-    void this.db.translations.update(cacheKey, { lastAccessedAt: now }).catch(() => {})
-    return { ...entry, lastAccessedAt: now }
+      const now = Date.now()
+      void this.db.translations.update(cacheKey, { lastAccessedAt: now }).catch(() => {})
+      return { ...entry, lastAccessedAt: now }
+    } catch {
+      return undefined
+    }
   }
 
   async getMany(cacheKeys: string[]): Promise<Map<string, CacheEntry>> {
     if (cacheKeys.length === 0) return new Map()
-    const uniqueKeys = [...new Set(cacheKeys)]
-    const rows = await this.db.translations.bulkGet(uniqueKeys)
-    const now = Date.now()
-    const map = new Map<string, CacheEntry>()
-    const updates: Array<{ key: string; changes: Partial<CacheEntry> }> = []
+    try {
+      const uniqueKeys = [...new Set(cacheKeys)]
+      const rows = await this.db.translations.bulkGet(uniqueKeys)
+      const now = Date.now()
+      const map = new Map<string, CacheEntry>()
+      const updates: Array<{ key: string; changes: Partial<CacheEntry> }> = []
 
-    for (const row of rows) {
-      if (!row) continue
-      map.set(row.cacheKey, { ...row, lastAccessedAt: now })
-      updates.push({ key: row.cacheKey, changes: { lastAccessedAt: now } })
-    }
+      for (const row of rows) {
+        if (!row) continue
+        map.set(row.cacheKey, { ...row, lastAccessedAt: now })
+        updates.push({ key: row.cacheKey, changes: { lastAccessedAt: now } })
+      }
 
-    if (updates.length > 0) {
-      void this.db.translations.bulkUpdate(updates).catch(() => {})
+      if (updates.length > 0) {
+        void this.db.translations.bulkUpdate(updates).catch(() => {})
+      }
+      return map
+    } catch {
+      return new Map()
     }
-    return map
   }
 
   async set(entry: Omit<CacheEntry, 'createdAt' | 'lastAccessedAt'>, maxEntries = 50000): Promise<void> {
@@ -79,35 +87,49 @@ export class TranslationCache {
     maxEntries = 50000,
   ): Promise<void> {
     if (entries.length === 0) return
-    const now = Date.now()
-    const rows: CacheEntry[] = entries.map(entry => ({
-      ...entry,
-      createdAt: now,
-      lastAccessedAt: now,
-    }))
-    await this.db.translations.bulkPut(rows)
-    await this.evictOverflow(maxEntries)
+    try {
+      const now = Date.now()
+      const rows: CacheEntry[] = entries.map(entry => ({
+        ...entry,
+        createdAt: now,
+        lastAccessedAt: now,
+      }))
+      await this.db.translations.bulkPut(rows)
+      await this.evictOverflow(maxEntries)
+    } catch {
+      // Degrade gracefully if IndexedDB quota or transaction fails
+    }
   }
 
   async clear(): Promise<void> {
-    await this.db.translations.clear()
+    try {
+      await this.db.translations.clear()
+    } catch {
+      // Ignore storage errors
+    }
   }
 
   async clearDomain(domain: string): Promise<number> {
     if (!domain) return 0
-    return this.db.translations.where('domain').equals(domain.toLowerCase()).delete()
+    try {
+      return await this.db.translations.where('domain').equals(domain.toLowerCase()).delete()
+    } catch {
+      return 0
+    }
   }
 
   async stats(): Promise<CacheStats> {
-    const all = await this.db.translations.toArray()
-    const byDomain: Record<string, number> = {}
-    for (const entry of all) {
-      const key = entry.domain || 'unknown'
-      byDomain[key] = (byDomain[key] ?? 0) + 1
-    }
-    return {
-      totalEntries: all.length,
-      byDomain,
+    try {
+      const byDomain: Record<string, number> = {}
+      let totalEntries = 0
+      await this.db.translations.orderBy('domain').eachKey(key => {
+        const domain = typeof key === 'string' && key ? key : 'unknown'
+        byDomain[domain] = (byDomain[domain] ?? 0) + 1
+        totalEntries += 1
+      })
+      return { totalEntries, byDomain }
+    } catch {
+      return { totalEntries: 0, byDomain: {} }
     }
   }
 

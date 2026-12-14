@@ -1,5 +1,5 @@
 import { defineBackground } from 'wxt/utils/define-background'
-import { TranslationCache } from '../src/core/cache'
+import { buildTranslationCacheKey, TranslationCache } from '../src/core/cache'
 import { createProviderRegistry, testProviderConnection } from '../src/core/providers'
 import {
   createPublicRuntimeSettings,
@@ -152,15 +152,33 @@ async function translateBatch(
         (pair): pair is { res: Extract<TranslationResult, { status: 'success' }>; task: TranslationTask } =>
           pair.res.status === 'success' && !pair.res.fromCache,
       )
-      .map(({ res, task }) => ({
-        cacheKey: task.cacheKey,
-        domain: task.domain,
-        sourceLang: task.sourceLang,
-        targetLang: task.targetLang,
-        providerId: res.providerId,
-        model: task.model,
-        translatedText: res.translatedText,
-      }))
+      .map(({ res, task }) => {
+        const usedFallback = res.providerId !== task.providerId
+        const providerCfg = settings.providers[res.providerId]
+        const model = usedFallback
+          ? (providerCfg?.values.model || providerCfg?.presetId || res.providerId)
+          : task.model
+        const cacheKey = usedFallback
+          ? buildTranslationCacheKey({
+              textHash: task.textHash,
+              sourceLang: task.sourceLang,
+              targetLang: task.targetLang,
+              providerId: res.providerId,
+              model,
+              promptVersion: task.promptVersion,
+              normalizeVersion: task.normalizeVersion,
+            })
+          : task.cacheKey
+        return {
+          cacheKey,
+          domain: task.domain,
+          sourceLang: task.sourceLang,
+          targetLang: task.targetLang,
+          providerId: res.providerId,
+          model,
+          translatedText: res.translatedText,
+        }
+      })
 
     if (toStore.length > 0) {
       void cache.setMany(toStore, settings.cacheMaxEntries).catch(() => {})

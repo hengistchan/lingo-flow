@@ -117,10 +117,25 @@ export class GoogleFreeTranslateProvider implements TranslationProvider {
     url.searchParams.set('sl', mapGoogleLanguage(task.sourceLang))
     url.searchParams.set('tl', mapGoogleLanguage(task.targetLang))
     url.searchParams.set('dt', 't')
-    url.searchParams.set('q', task.requestText)
 
+    const usePost = task.requestText.length > 1500
+    if (!usePost) {
+      url.searchParams.set('q', task.requestText)
+    }
+
+    const requestSignal = createTimeoutSignal(signal)
     try {
-      const response = await fetch(url.toString(), { signal })
+      const response = await fetch(
+        url.toString(),
+        usePost
+          ? {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+              body: new URLSearchParams({ q: task.requestText }).toString(),
+              signal: requestSignal,
+            }
+          : { signal: requestSignal },
+      )
       if (!response.ok) {
         return failedResult(task, this.id, httpError(response.status, 'Google Translate Free'))
       }
@@ -137,6 +152,14 @@ export class GoogleFreeTranslateProvider implements TranslationProvider {
         .map(segment => (Array.isArray(segment) && typeof segment[0] === 'string' ? segment[0] : ''))
         .join('')
         .trim()
+
+      if (!translated && task.requestText.trim().length > 0) {
+        return failedResult(task, this.id, {
+          code: 'invalid_response',
+          message: 'Google Translate Free returned an empty translation.',
+          retryable: true,
+        })
+      }
 
       const detectedSourceLang = typeof data[2] === 'string' ? data[2] : undefined
       return {
@@ -209,15 +232,19 @@ export class OpenAICompatibleProvider implements TranslationProvider {
       payload.enable_thinking = false
     }
 
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    }
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`
+    }
+
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
+        headers,
         body: JSON.stringify(payload),
-        signal: options?.signal,
+        signal: createTimeoutSignal(options?.signal),
       })
 
       if (!response.ok) {
@@ -287,7 +314,7 @@ export class AzureTranslatorProvider implements TranslationProvider {
           'Ocp-Apim-Subscription-Region': this.config.values.region.trim(),
         },
         body: JSON.stringify(tasks.map(task => ({ Text: task.requestText }))),
-        signal: options?.signal,
+        signal: createTimeoutSignal(options?.signal),
       })
 
       if (!response.ok) {
@@ -522,7 +549,28 @@ function abortError(): TranslationError {
   }
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
+
+function createTimeoutSignal(signal?: AbortSignal, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): AbortSignal | undefined {
+  if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') {
+    return signal
+  }
+  const timeoutSignal = AbortSignal.timeout(timeoutMs)
+  if (!signal) return timeoutSignal
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([signal, timeoutSignal])
+  }
+  return signal
+}
+
 function normalizeCaughtError(error: unknown): TranslationError {
+  if (error instanceof Error && error.name === 'TimeoutError') {
+    return {
+      code: 'timeout',
+      message: 'Translation request timed out.',
+      retryable: true,
+    }
+  }
   if (error instanceof Error && (error.name === 'AbortError' || (error as { code?: string }).code === 'translation_session_cancelled')) {
     return abortError()
   }

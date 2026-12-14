@@ -5,7 +5,6 @@ const HOST_ATTR = 'data-lingoflow-floating-pill'
 export type FloatingPillCallbacks = {
   onModeChange: (mode: PageDisplayMode) => void
   onStop?: () => void
-  onClear?: () => void
 }
 
 export type FloatingPillState = {
@@ -157,6 +156,15 @@ export class FloatingModePill {
       progress.className = 'progress'
       progress.textContent = `${this.state.translated}/${this.state.total}`
       container.appendChild(progress)
+
+      if (this.callbacks.onStop) {
+        const stopBtn = this.doc.createElement('button')
+        stopBtn.type = 'button'
+        stopBtn.dataset.action = 'stop'
+        stopBtn.textContent = zh ? '停止' : 'Stop'
+        stopBtn.addEventListener('click', () => this.callbacks.onStop?.())
+        container.appendChild(stopBtn)
+      }
     }
 
     const modes: Array<{ value: PageDisplayMode; label: string }> = [

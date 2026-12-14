@@ -53,6 +53,44 @@ const RENDERER_STYLES = `
 }
 `
 
+const CONTAINER_INSERTION_TAGS = new Set(['li', 'td', 'th', 'figcaption'])
+
+function ensureRendererStyles(doc: Document, root: Document | ShadowRoot = doc): void {
+  const existing = root.getElementById?.(STYLE_ELEMENT_ID)
+  if (existing) return
+
+  const style = doc.createElement('style')
+  style.id = STYLE_ELEMENT_ID
+  style.dataset.lingoflowGenerated = 'true'
+  style.textContent = RENDERER_STYLES
+
+  if (root.nodeType === 9) {
+    const targetDoc = root as Document
+    ;(targetDoc.head ?? targetDoc.documentElement)?.appendChild(style)
+  } else {
+    root.appendChild(style)
+  }
+}
+
+function insertStatusElement(target: HTMLElement, element: HTMLElement): void {
+  const tag = target.tagName.toLowerCase()
+  if (CONTAINER_INSERTION_TAGS.has(tag)) {
+    if (tag === 'li') {
+      const nestedList = Array.from(target.children).find(child => {
+        const childTag = child.tagName.toLowerCase()
+        return childTag === 'ul' || childTag === 'ol'
+      })
+      if (nestedList) {
+        target.insertBefore(element, nestedList)
+        return
+      }
+    }
+    target.appendChild(element)
+    return
+  }
+  target.insertAdjacentElement('afterend', element)
+}
+
 type RenderedRecord = {
   block: TranslationBlock
   binding: BlockBinding
@@ -70,20 +108,7 @@ export class PageRenderer {
   ) {}
 
   ensureStyles(root: Document | ShadowRoot = this.doc): void {
-    const existing = root.getElementById?.(STYLE_ELEMENT_ID)
-    if (existing) return
-
-    const style = this.doc.createElement('style')
-    style.id = STYLE_ELEMENT_ID
-    style.dataset.lingoflowGenerated = 'true'
-    style.textContent = RENDERER_STYLES
-
-    if (root.nodeType === 9) {
-      const doc = root as Document
-      ;(doc.head ?? doc.documentElement)?.appendChild(style)
-    } else {
-      root.appendChild(style)
-    }
+    ensureRendererStyles(this.doc, root)
   }
 
   getDisplayMode(): PageDisplayMode {
@@ -102,7 +127,7 @@ export class PageRenderer {
     markGeneratedNode(placeholder, block.id)
 
     const target = findSafeBlockAncestor(binding.carrierElement)
-    target.insertAdjacentElement('afterend', placeholder)
+    insertStatusElement(target, placeholder)
     this.loadingNodes.set(block.id, placeholder)
   }
 
@@ -160,7 +185,7 @@ export class PageRenderer {
     markGeneratedNode(errNode, block.id)
 
     const target = findSafeBlockAncestor(binding.carrierElement)
-    target.insertAdjacentElement('afterend', errNode)
+    insertStatusElement(target, errNode)
     this.rendered.set(block.id, {
       block: { ...block, status: 'error', error: message },
       binding,
@@ -229,16 +254,26 @@ export type PartialTranslationRenderInput = {
 
 export function renderPartialTranslation(input: PartialTranslationRenderInput): HTMLElement {
   const doc = input.sourceElement.ownerDocument
-  const hostTarget = findSafeBlockAncestor(input.sourceElement)
+  const rootNode = input.sourceElement.getRootNode()
+  const styleRoot = rootNode instanceof ShadowRoot ? rootNode : doc
+  ensureRendererStyles(doc, styleRoot)
 
-  let group = hostTarget.nextElementSibling as HTMLElement | null
+  const hostTarget = findSafeBlockAncestor(input.sourceElement)
+  const insertInside = CONTAINER_INSERTION_TAGS.has(hostTarget.tagName.toLowerCase())
+
+  let group: HTMLElement | null = insertInside
+    ? hostTarget.querySelector<HTMLElement>(
+        `:scope > [data-lingoflow-partial-translation-group="${CSS.escape(input.sourceKey)}"]`,
+      )
+    : (hostTarget.nextElementSibling as HTMLElement | null)
+
   if (!group || group.dataset.lingoflowPartialTranslationGroup !== input.sourceKey) {
     group = doc.createElement('div')
     group.className = 'lingoflow-partial-group notranslate'
     group.dataset.lingoflowPartialTranslationGroup = input.sourceKey
     group.dataset.lingoflowGenerated = 'true'
     group.setAttribute('translate', 'no')
-    hostTarget.insertAdjacentElement('afterend', group)
+    insertStatusElement(hostTarget, group)
   }
 
   let item = group.querySelector<HTMLElement>(`[data-lingoflow-partial-translation="${CSS.escape(input.id)}"]`)

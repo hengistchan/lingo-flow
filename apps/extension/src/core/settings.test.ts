@@ -55,4 +55,30 @@ describe('settings', () => {
     expect(summary.providerConfigured).toBe(true)
     expect('providers' in summary).toBe(false)
   })
+
+  it('migrates legacy v1 flat providers, renamed v6 fields, and rejects auto targetLang', () => {
+    const legacy = {
+      version: 1,
+      interfaceLocale: 'en',
+      maxCacheItems: 12000,
+      renderMode: 'replace',
+      targetLang: 'auto',
+      defaultProviderId: 'openai',
+      providers: {
+        openai: { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-old', model: 'gpt-4o' },
+        azure: { endpoint: 'https://api.cognitive.microsofttranslator.com', key: 'az-key', region: 'eastasia' },
+      },
+    }
+
+    const migrated = migrateSettings(legacy)
+    expect(migrated.uiLanguage).toBe('en')
+    expect(migrated.cacheMaxEntries).toBe(12000)
+    expect(migrated.displayMode).toBe('translation-only')
+    expect(migrated.targetLang).toBe('zh-Hans')
+    expect(migrated.defaultProviderId).toBe('openai-compatible')
+    expect(migrated.providers['openai-compatible'].values.apiKey).toBe('sk-old')
+    expect(migrated.providers['azure-translator'].values.key).toBe('az-key')
+    expect('openai' in migrated.providers).toBe(false)
+    expect('azure' in migrated.providers).toBe(false)
+  })
 })

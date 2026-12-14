@@ -18,7 +18,7 @@ export function extractInlineText(element: HTMLElement): {
   const inlineTokens: InlineToken[] = []
 
   clone.querySelectorAll('code, kbd, a').forEach(node => {
-    if (!(node instanceof HTMLElement)) return
+    if (!(node instanceof HTMLElement) || !clone.contains(node)) return
     const tokenText = normalizeText(node.innerText || node.textContent || '')
     if (!tokenText) return
 
@@ -65,7 +65,7 @@ export function protectInlineTextPatterns(text: string, inlineTokens: InlineToke
   return [
     /https?:\/\/[^\s)]+/g,
     /@[a-zA-Z0-9][\w.-]*\/[a-zA-Z0-9][\w.-]*/g,
-    /\b[0-9a-f]{7,40}\b/gi,
+    /(?=\b[0-9a-f]*\d)(?=\b[0-9a-f]*[a-f])\b[0-9a-f]{7,40}\b/gi,
   ].reduce(
     (value, pattern) =>
       value.replace(pattern, match => {

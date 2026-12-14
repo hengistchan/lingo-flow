@@ -48,6 +48,7 @@ const targetManuallyChanged = ref(false)
 const activeTabId = ref<number | undefined>()
 const activeTabUrl = ref<string | undefined>()
 const busy = ref(false)
+const siteCacheCleared = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 const locale = computed<UiLocale>(() => {
@@ -237,7 +238,7 @@ async function handleToggleExcludeSite(): Promise<void> {
     const fullSettings = await sendChromeMessage<AppSettings>({ type: 'settings/get' })
     const domain = normalizeDomain(activeDomain.value)
     const nextExcluded = isExcluded.value
-      ? fullSettings.excludedDomains.filter(item => normalizeDomain(item) !== domain)
+      ? fullSettings.excludedDomains.filter(item => !isDomainExcluded(domain, [item]))
       : [...fullSettings.excludedDomains, domain]
 
     const saved = await sendChromeMessage<AppSettings>({
@@ -274,6 +275,10 @@ async function handleClearSiteCache(): Promise<void> {
       type: 'translation-cache/clear',
       payload: { domain: activeDomain.value },
     })
+    siteCacheCleared.value = true
+    setTimeout(() => {
+      siteCacheCleared.value = false
+    }, 2000)
   } catch {
     // Ignore
   }
@@ -332,7 +337,13 @@ onUnmounted(() => {
     </section>
 
     <section v-else class="popup__body">
-      <p class="popup__hint">{{ copy('popup.autoDetect') }}</p>
+      <p class="popup__hint">
+        {{
+          summary.sourceLang === 'auto'
+            ? copy('popup.autoDetect')
+            : getLanguageLabel(summary.sourceLang, locale)
+        }}
+      </p>
 
       <label class="popup__field">
         <span>{{ copy('popup.targetLanguage') }}</span>
@@ -407,7 +418,7 @@ onUnmounted(() => {
           <lf-button
             v-if="activeDomain && summary.cacheEnabled"
             variant="ghost"
-            :label="copy('popup.clearSiteCache')"
+            :label="siteCacheCleared ? copy('options.data.cacheCleared') : copy('popup.clearSiteCache')"
             @click="handleClearSiteCache"
           />
         </div>

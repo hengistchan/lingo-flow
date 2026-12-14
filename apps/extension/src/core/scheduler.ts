@@ -89,36 +89,52 @@ export class TranslationScheduler {
     executor: BatchExecutor,
     signal?: AbortSignal,
   ): Promise<TranslationResult[]> {
-    let lastResults: TranslationResult[] = []
+    const resolvedByTaskId = new Map<string, TranslationResult>()
+    let pending = [...batch]
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       if (signal?.aborted) return []
-      lastResults = await executor(batch, signal)
+      const attemptResults = await executor(pending, signal)
       if (signal?.aborted) return []
 
-      const allSucceeded = lastResults.length === batch.length && lastResults.every(r => r.status === 'success')
-      if (allSucceeded) return lastResults
-
-      const anyRetryable = lastResults.some(r => r.status === 'failed' && r.error.retryable)
-      if (!anyRetryable) break
-
-      // Binary-split degrade on batch mismatch or invalid_response when batch has >1 item
-      const batchFormatFailed =
-        batch.length > 1 &&
-        lastResults.every(r => r.status === 'failed' && r.error.code === 'invalid_response')
-      if (batchFormatFailed) {
-        const mid = Math.ceil(batch.length / 2)
-        const left = await this.executeBatchWithFallback(batch.slice(0, mid), executor, signal)
-        const right = await this.executeBatchWithFallback(batch.slice(mid), executor, signal)
-        return [...left, ...right]
+      const nextPending: TranslationTask[] = []
+      const retryableFailedResults: TranslationResult[] = []
+      for (let i = 0; i < pending.length; i++) {
+        const task = pending[i]
+        const res = attemptResults[i]
+        if (!res) continue
+        resolvedByTaskId.set(task.id, res)
+        if (res.status === 'failed' && res.error.retryable) {
+          nextPending.push(task)
+          retryableFailedResults.push(res)
+        }
       }
 
+      if (nextPending.length === 0) break
+
+      // Binary-split degrade on batch mismatch or invalid_response when pending has >1 item
+      const batchFormatFailed =
+        nextPending.length > 1 &&
+        retryableFailedResults.every(r => r.status === 'failed' && r.error.code === 'invalid_response')
+      if (batchFormatFailed) {
+        const mid = Math.ceil(nextPending.length / 2)
+        const left = await this.executeBatchWithFallback(nextPending.slice(0, mid), executor, signal)
+        const right = await this.executeBatchWithFallback(nextPending.slice(mid), executor, signal)
+        for (const r of [...left, ...right]) {
+          resolvedByTaskId.set(r.taskId, r)
+        }
+        break
+      }
+
+      pending = nextPending
       if (attempt < this.maxRetries && this.retryDelayMs > 0) {
         await delay(this.retryDelayMs * (attempt + 1), signal)
       }
     }
 
-    return lastResults
+    return batch
+      .map(task => resolvedByTaskId.get(task.id))
+      .filter((res): res is TranslationResult => Boolean(res))
   }
 }
 
