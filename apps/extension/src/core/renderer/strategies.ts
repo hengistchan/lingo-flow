@@ -80,6 +80,9 @@ abstract class BaseInsertionStrategy implements InsertionStrategy {
     translation.classList.add('lingoflow-translation')
     translation.classList.toggle('lingoflow-translation-inline', this.inlineTranslation)
     translation.classList.toggle('lingoflow-translation-block', !this.inlineTranslation)
+    if (!this.inlineTranslation && isTableCellElement(plan.target)) {
+      translation.classList.add('lingoflow-translation-table-cell')
+    }
     return translation
   }
 
@@ -273,4 +276,9 @@ export function findSafeBlockAncestor(source: HTMLElement): HTMLElement {
     current = current.parentElement
   }
   return source
+}
+
+function isTableCellElement(element: HTMLElement): boolean {
+  const tag = element.tagName.toLowerCase()
+  return tag === 'td' || tag === 'th'
 }

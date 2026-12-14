@@ -6,6 +6,8 @@ export type SchedulerOptions = {
   concurrency?: number
   maxRetries?: number
   retryDelayMs?: number
+  rateLimitBaseDelayMs?: number
+  maxRateLimitPauses?: number
 }
 
 export type BatchExecutor = (
@@ -19,6 +21,8 @@ export class TranslationScheduler {
   private readonly concurrency: number
   private readonly maxRetries: number
   private readonly retryDelayMs: number
+  private readonly rateLimitBaseDelayMs: number
+  private readonly maxRateLimitPauses: number
 
   constructor(options: SchedulerOptions = {}) {
     this.maxItemsPerBatch = Math.max(1, options.maxItemsPerBatch ?? 10)
@@ -26,6 +30,8 @@ export class TranslationScheduler {
     this.concurrency = Math.max(1, options.concurrency ?? 4)
     this.maxRetries = Math.max(0, options.maxRetries ?? 1)
     this.retryDelayMs = Math.max(0, options.retryDelayMs ?? 300)
+    this.rateLimitBaseDelayMs = Math.max(0, options.rateLimitBaseDelayMs ?? 2000)
+    this.maxRateLimitPauses = Math.max(0, options.maxRateLimitPauses ?? 3)
   }
 
   createBatches(tasks: TranslationTask[]): TranslationTask[][] {
@@ -63,13 +69,22 @@ export class TranslationScheduler {
     const batches = this.createBatches(tasks)
     const allResults: TranslationResult[] = []
     let cursor = 0
+    const rateLimitState = {
+      pauseUntil: 0,
+      consecutiveHits: 0,
+    }
 
     const worker = async () => {
       while (cursor < batches.length) {
         if (options?.signal?.aborted) return
         const batchIndex = cursor++
         const batch = batches[batchIndex]
-        const results = await this.executeBatchWithFallback(batch, executor, options?.signal)
+        const results = await this.executeBatchWithFallback(
+          batch,
+          executor,
+          options?.signal,
+          rateLimitState,
+        )
         if (options?.signal?.aborted) return
         allResults.push(...results)
         options?.onBatchComplete?.(results)
@@ -88,29 +103,77 @@ export class TranslationScheduler {
     batch: TranslationTask[],
     executor: BatchExecutor,
     signal?: AbortSignal,
+    rateLimitState: { pauseUntil: number; consecutiveHits: number } = {
+      pauseUntil: 0,
+      consecutiveHits: 0,
+    },
   ): Promise<TranslationResult[]> {
     const resolvedByTaskId = new Map<string, TranslationResult>()
     let pending = [...batch]
+    let rateLimitRetries = 0
+    let attempt = 0
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    while (attempt <= this.maxRetries) {
       if (signal?.aborted) return []
+      let remainingPause = rateLimitState.pauseUntil - Date.now()
+      while (remainingPause > 0) {
+        const staggerMs =
+          this.concurrency > 1 && this.rateLimitBaseDelayMs > 0
+            ? Math.round(Math.random() * Math.min(250, this.rateLimitBaseDelayMs))
+            : 0
+        await delay(remainingPause + staggerMs, signal)
+        if (signal?.aborted) return []
+        remainingPause = rateLimitState.pauseUntil - Date.now()
+      }
+
       const attemptResults = await executor(pending, signal)
       if (signal?.aborted) return []
 
       const nextPending: TranslationTask[] = []
       const retryableFailedResults: TranslationResult[] = []
+      let hitRateLimit = false
+      let anySuccess = false
+
       for (let i = 0; i < pending.length; i++) {
         const task = pending[i]
         const res = attemptResults[i]
         if (!res) continue
         resolvedByTaskId.set(task.id, res)
-        if (res.status === 'failed' && res.error.retryable) {
+        if (res.status === 'success') {
+          anySuccess = true
+        } else if (res.error.retryable) {
+          if (res.error.code === 'rate_limit') hitRateLimit = true
           nextPending.push(task)
           retryableFailedResults.push(res)
         }
       }
 
+      if (anySuccess && !hitRateLimit) {
+        rateLimitState.consecutiveHits = 0
+      }
+
       if (nextPending.length === 0) break
+
+      if (hitRateLimit) {
+        if (rateLimitRetries >= this.maxRateLimitPauses) {
+          // Exhausted rate-limit pauses: do not fall through to unthrottled short retry
+          break
+        }
+        rateLimitRetries += 1
+        const now = Date.now()
+        // Deduplicate concurrent workers hitting the same rate-limit wave
+        if (now >= rateLimitState.pauseUntil) {
+          rateLimitState.consecutiveHits += 1
+          const backoff = Math.min(
+            30_000,
+            this.rateLimitBaseDelayMs * 2 ** Math.max(0, rateLimitState.consecutiveHits - 1),
+          )
+          const jitter = Math.round(backoff * 0.1 * Math.random())
+          rateLimitState.pauseUntil = now + backoff + jitter
+        }
+        pending = nextPending
+        continue
+      }
 
       // Binary-split degrade on batch mismatch or invalid_response when pending has >1 item
       const batchFormatFailed =
@@ -118,8 +181,18 @@ export class TranslationScheduler {
         retryableFailedResults.every(r => r.status === 'failed' && r.error.code === 'invalid_response')
       if (batchFormatFailed) {
         const mid = Math.ceil(nextPending.length / 2)
-        const left = await this.executeBatchWithFallback(nextPending.slice(0, mid), executor, signal)
-        const right = await this.executeBatchWithFallback(nextPending.slice(mid), executor, signal)
+        const left = await this.executeBatchWithFallback(
+          nextPending.slice(0, mid),
+          executor,
+          signal,
+          rateLimitState,
+        )
+        const right = await this.executeBatchWithFallback(
+          nextPending.slice(mid),
+          executor,
+          signal,
+          rateLimitState,
+        )
         for (const r of [...left, ...right]) {
           resolvedByTaskId.set(r.taskId, r)
         }
@@ -127,8 +200,9 @@ export class TranslationScheduler {
       }
 
       pending = nextPending
-      if (attempt < this.maxRetries && this.retryDelayMs > 0) {
-        await delay(this.retryDelayMs * (attempt + 1), signal)
+      attempt += 1
+      if (attempt <= this.maxRetries && this.retryDelayMs > 0) {
+        await delay(this.retryDelayMs * attempt, signal)
       }
     }
 

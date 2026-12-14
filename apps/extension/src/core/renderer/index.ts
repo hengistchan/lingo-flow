@@ -26,10 +26,15 @@ const RENDERER_STYLES = `
   border-left: 2px solid currentColor;
   border-left-color: color-mix(in srgb, currentColor 28%, transparent);
   line-height: 1.65;
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 .lingoflow-translation-inline {
   display: inline;
   opacity: 0.9;
+}
+.lingoflow-translation-table-cell[data-lingoflow-mode="bilingual"] {
+  contain: inline-size;
 }
 .lingoflow-loading {
   opacity: 0.6;
@@ -116,6 +121,7 @@ export class PageRenderer {
   }
 
   renderLoading(block: TranslationBlock, binding: BlockBinding): void {
+    if (this.displayMode === 'original') return
     if (!binding.carrierElement.isConnected) return
     this.ensureStyles(binding.shadowRoot ?? this.doc)
     this.removeLoading(block.id)
@@ -197,17 +203,23 @@ export class PageRenderer {
     })
   }
 
+  runWithViewportAnchor<T>(mutate: () => T, affectedElements?: HTMLElement[]): T {
+    return withViewportAnchor(this.doc, mutate, affectedElements)
+  }
+
   setDisplayMode(mode: PageDisplayMode): void {
     this.displayMode = mode
-    for (const record of this.rendered.values()) {
-      if (!record.binding.carrierElement.isConnected) continue
-      const { hiddenSourceNodes } = applyDisplayMode({
-        mode,
-        sourceNodes: [record.binding.carrierElement],
-        insertedNodes: record.result.insertedNodes,
-      })
-      record.result.hiddenSourceNodes = hiddenSourceNodes
-    }
+    withViewportAnchor(this.doc, () => {
+      for (const record of this.rendered.values()) {
+        if (!record.binding.carrierElement.isConnected) continue
+        const { hiddenSourceNodes } = applyDisplayMode({
+          mode,
+          sourceNodes: [record.binding.carrierElement],
+          insertedNodes: record.result.insertedNodes,
+        })
+        record.result.hiddenSourceNodes = hiddenSourceNodes
+      }
+    })
   }
 
   revertBlock(blockId: string): void {
@@ -303,4 +315,66 @@ export function renderPartialTranslation(input: PartialTranslationRenderInput): 
 
 export function clearPartialTranslations(doc: Document = document): void {
   doc.querySelectorAll('[data-lingoflow-partial-translation-group]').forEach(el => el.remove())
+}
+
+function withViewportAnchor<T>(
+  doc: Document,
+  mutate: () => T,
+  affectedElements?: HTMLElement[],
+): T {
+  const view = doc.defaultView
+  if (
+    !view ||
+    typeof doc.elementFromPoint !== 'function' ||
+    typeof view.scrollBy !== 'function' ||
+    (view.scrollY ?? 0) <= 0
+  ) {
+    return mutate()
+  }
+
+  const width = view.innerWidth || 0
+  const height = view.innerHeight || 0
+  if (width <= 0 || height <= 0) return mutate()
+
+  // Skip layout anchoring if all mutated elements are strictly below the viewport
+  if (affectedElements && affectedElements.length > 0) {
+    const anyAtOrAboveViewport = affectedElements.some(el => {
+      if (!el.isConnected || typeof el.getBoundingClientRect !== 'function') return false
+      return el.getBoundingClientRect().top <= height
+    })
+    if (!anyAtOrAboveViewport) {
+      return mutate()
+    }
+  }
+
+  let anchor: Element | null = null
+  for (const ratio of [0.5, 0.33, 0.66]) {
+    const hit = doc.elementFromPoint(Math.floor(width / 2), Math.floor(height * ratio))
+    if (hit && !(hit instanceof HTMLElement && hit.dataset.lingoflowGenerated === 'true')) {
+      anchor = hit
+      break
+    }
+  }
+
+  if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
+    return mutate()
+  }
+
+  const beforeRect = anchor.getBoundingClientRect()
+  if (beforeRect.height === 0 && beforeRect.width === 0) {
+    return mutate()
+  }
+
+  const result = mutate()
+  if (anchor.isConnected) {
+    const afterRect = anchor.getBoundingClientRect()
+    // If anchor was hidden (e.g. switching to translation-only), skip compensation to avoid jumping to top=0
+    if (afterRect.height > 0 || afterRect.width > 0) {
+      const delta = afterRect.top - beforeRect.top
+      if (Math.abs(delta) > 0.5) {
+        view.scrollBy({ top: delta, behavior: 'instant' })
+      }
+    }
+  }
+  return result
 }

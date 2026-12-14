@@ -8,14 +8,18 @@ import type {
 } from '../types'
 import { discoverContentRoots } from './content-root'
 import {
+  createStyleCache,
   hasBlockLevelChildren,
+  hasNoTranslateMarker,
   hasTooManyInteractiveElements,
   IGNORE_SELECTORS,
   isGeneratedByLingoFlow,
+  isIconFontElement,
   isInsideUIExclusion,
   isInViewport,
   isTranslatableTableCell,
   isVisible,
+  type StyleCache,
 } from './filters'
 import { extractInlineText } from './inline-tokenization'
 
@@ -66,9 +70,11 @@ export async function extractBlocks(
   const translationPosition = options.translationPosition ?? 'after'
   const ruleId = options.ruleId ?? 'generic'
 
+  const styleCache = createStyleCache()
   const contentRoots = discoverContentRoots(root, {
     contentRootSelectors: options.contentRootSelectors,
     excludeSelectors,
+    styleCache,
   })
 
   const collected: ExtractedBlock[] = []
@@ -79,7 +85,7 @@ export async function extractBlocks(
     const elements = collectCandidateElements(scanTarget, translatableSelectors)
     for (const element of elements) {
       if (seenElements.has(element)) continue
-      if (shouldSkipElement(element, excludeSelectors, seenElements)) continue
+      if (shouldSkipElement(element, excludeSelectors, seenElements, styleCache)) continue
 
       const blockType = detectBlockType(element)
       const { text, requestText, inlineTokens } = extractInlineText(element)
@@ -159,9 +165,12 @@ function shouldSkipElement(
   element: HTMLElement,
   excludeSelectors: string[],
   seenElements: Set<HTMLElement>,
+  styleCache?: StyleCache,
 ): boolean {
-  if (!isVisible(element)) return true
+  if (!isVisible(element, styleCache)) return true
   if (isGeneratedByLingoFlow(element)) return true
+  if (hasNoTranslateMarker(element)) return true
+  if (isIconFontElement(element, styleCache)) return true
   if (isInsideUIExclusion(element)) return true
   if (matchesExclude(element, excludeSelectors)) return true
   if (hasTooManyInteractiveElements(element)) return true
