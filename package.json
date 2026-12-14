@@ -33,7 +33,9 @@
     "package:chrome": "pnpm --filter @lingoflow/extension package:chrome",
     "package:edge": "pnpm --filter @lingoflow/extension package:edge",
     "package:rc": "pnpm clean:extension && pnpm package:chrome && pnpm package:edge && pnpm verify:release",
-    "verify:release": "node scripts/verify-release.mjs"
+    "verify:release": "node scripts/verify-release.mjs",
+    "verify:store": "node scripts/verify-store-assets.mjs",
+    "generate:store-assets": "node scripts/generate-store-assets.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.60.0",
