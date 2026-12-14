@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { BUILT_IN_PRESETS, isProviderConfigured } from '@lingoflow/providers'
-import { sendChromeMessage, t } from '@lingoflow/shared'
+import { BUILT_IN_PRESETS } from '../core/providers'
+import { isProviderConfigured, sendChromeMessage, t, type MessageKey } from '../core/shared'
 import type {
   AppSettings,
   ProviderConnectionMessageCode,
   ProviderConnectionResult,
   UiLocale,
-} from '@lingoflow/types'
+} from '../core/types'
 import { getProviderEndpoint, hasRuntimeApi, requestProviderOriginAccess } from '../provider-access'
 import LfButton from './LfButton.vue'
 import LfFormField from './LfFormField.vue'
@@ -62,9 +62,13 @@ const fallbackProviderOptions = computed(() => [
     .filter(([id]) => id !== props.modelValue.defaultProviderId)
     .map(([id, config]) => ({ value: id, label: config.name })),
 ])
-const connectionMessage = computed(() =>
-  connectionResult.value ? copy(connectionCopyKey(connectionResult.value.messageCode)) : '',
-)
+const connectionMessage = computed(() => {
+  if (!connectionResult.value) return ''
+  if (connectionResult.value.detail === 'permission_denied') {
+    return copy('options.provider.permissionDenied')
+  }
+  return copy(connectionCopyKey(connectionResult.value.messageCode))
+})
 const providerGuide = computed(() => {
   const presetId = activeProvider.value?.presetId
   if (presetId === 'google-free-translate') return localCopy('googleGuide')
@@ -81,7 +85,7 @@ onUnmounted(() => {
   if (removeProviderConfirmationTimer) clearTimeout(removeProviderConfirmationTimer)
 })
 
-function copy(key: Parameters<typeof t>[1]): string {
+function copy(key: MessageKey): string {
   return t(props.locale, key)
 }
 
@@ -199,29 +203,33 @@ async function testConnection(): Promise<void> {
   testingConnection.value = true
   connectionResult.value = undefined
   try {
-    if (!hasRuntimeApi()) {
+    if (!isProviderConfigured(provider) || !hasRuntimeApi()) {
       connectionResult.value = {
         ok: false,
         providerId: provider.id,
-        messageCode: 'config_incomplete',
+        latencyMs: 0,
+        messageCode: 'provider_not_configured',
       }
     } else if (!(await requestProviderOriginAccess(getProviderEndpoint(provider)))) {
       connectionResult.value = {
         ok: false,
         providerId: provider.id,
-        messageCode: 'permission_denied',
+        latencyMs: 0,
+        messageCode: 'network_error',
+        detail: 'permission_denied',
       }
     } else {
       connectionResult.value = await sendChromeMessage<ProviderConnectionResult>({
-        type: 'provider/testConnection',
-        payload: { providerId: provider.id, config: cloneJson(provider) },
+        type: 'provider/test',
+        payload: { provider: cloneJson(provider) },
       })
     }
   } catch {
     connectionResult.value = {
       ok: false,
       providerId: provider.id,
-      messageCode: 'provider_failed',
+      latencyMs: 0,
+      messageCode: 'connection_failed',
     }
   } finally {
     testingConnection.value = false
@@ -229,30 +237,24 @@ async function testConnection(): Promise<void> {
   }
 }
 
-function connectionCopyKey(code: ProviderConnectionMessageCode): Parameters<typeof t>[1] {
-  const keys: Record<ProviderConnectionMessageCode, Parameters<typeof t>[1]> = {
-    connection_ok: 'options.connectionOk',
-    config_incomplete: 'options.connectionConfigIncomplete',
-    authentication_failed: 'options.connectionAuthenticationFailed',
-    network_failed: 'options.connectionNetworkFailed',
-    permission_denied: 'options.connectionPermissionDenied',
-    provider_failed: 'options.connectionProviderFailed',
+function connectionCopyKey(code: ProviderConnectionMessageCode): MessageKey {
+  const keys: Record<ProviderConnectionMessageCode, MessageKey> = {
+    connection_success: 'options.provider.conn.connection_success',
+    provider_not_configured: 'options.provider.conn.provider_not_configured',
+    auth_failed: 'options.provider.conn.auth_failed',
+    rate_limited: 'options.provider.conn.rate_limited',
+    network_error: 'options.provider.conn.network_error',
+    invalid_response: 'options.provider.conn.invalid_response',
+    connection_failed: 'options.provider.conn.connection_failed',
   }
   return keys[code]
 }
 
-function reasoningEffortCopyKey(
-  effort: typeof reasoningEffortOptions[number],
-): Parameters<typeof t>[1] {
-  const keys: Record<typeof reasoningEffortOptions[number], Parameters<typeof t>[1]> = {
-    auto: 'options.reasoningAuto',
-    none: 'options.reasoningNone',
-    minimal: 'options.reasoningMinimal',
-    low: 'options.reasoningLow',
-    medium: 'options.reasoningMedium',
-    high: 'options.reasoningHigh',
-  }
-  return keys[effort]
+function reasoningLabel(effort: typeof reasoningEffortOptions[number]): string {
+  const labels = props.locale === 'zh-Hans'
+    ? { auto: '自动', none: '关闭', minimal: '极低', low: '低', medium: '中', high: '高' }
+    : { auto: 'Auto', none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High' }
+  return labels[effort]
 }
 
 function cloneJson<T>(value: T): T {
@@ -262,17 +264,27 @@ function cloneJson<T>(value: T): T {
 const LOCAL_COPY = {
   en: {
     guide: 'Before you connect',
-    googleGuide: 'Ready immediately. No API key or extra website permission is required. Four concurrent batches tested fastest; LingoFlow caps Google requests at 40 across tabs. Use a dedicated service when privacy, reliability, or terminology control is critical.',
+    googleGuide: 'Ready immediately. No API key or extra website permission is required. Use a dedicated service when privacy or higher accuracy is important.',
     azureGuide: 'Enter the Translator endpoint, subscription key, and resource region. LingoFlow asks for access only to the endpoint origin you configure.',
-    openAIGuide: 'Works with OpenAI and compatible servers such as Ollama or LM Studio. Confirm the Base URL includes /v1, choose a model that supports chat completions, then grant access only to that origin.',
+    openAIGuide: 'Works with OpenAI, DeepSeek, Qwen, Ollama, or LM Studio. Confirm the Base URL includes /v1 and choose a chat completions model.',
     optional: 'Optional',
+    customOpenAI: 'Custom OpenAI-compatible',
+    customName: 'Name',
+    reasoningEffort: 'Reasoning effort',
+    disableThinking: 'Disable thinking',
+    concurrencyDesc: 'Parallel translation batches sent simultaneously (1–8).',
   },
   'zh-Hans': {
     guide: '连接前说明',
-    googleGuide: '无需 API Key 或额外网站权限，可立即使用。实测 4 个并发批次最快，LingoFlow 会将跨标签页的 Google 请求总数限制在 40；如果隐私、稳定性或术语控制很重要，请使用已配置的翻译服务。',
-    azureGuide: '填写 Translator Endpoint、订阅密钥和资源区域。LingoFlow 只会请求访问你配置的 Endpoint 来源。',
-    openAIGuide: '兼容 OpenAI、Ollama、LM Studio 等服务。确认 Base URL 包含 /v1，选择支持 Chat Completions 的模型，然后仅授权该来源。',
+    googleGuide: '免配置开箱即用，无需 API Key 或额外网站权限。如对隐私或译文质量要求更高，可切换为 OpenAI 兼容模型。',
+    azureGuide: '填写 Translator Endpoint、订阅密钥和资源区域。LingoFlow 仅请求访问所配置地址的来源。',
+    openAIGuide: '兼容 OpenAI、DeepSeek、Qwen、Ollama、LM Studio 等服务。确认 Base URL 包含 /v1 并选择支持对话补全的模型。',
     optional: '可选',
+    customOpenAI: '自定义 OpenAI 兼容服务',
+    customName: '名称',
+    reasoningEffort: '推理强度',
+    disableThinking: '关闭思考模式',
+    concurrencyDesc: '同时并发请求的翻译批次数（1–8）。',
   },
 } as const
 </script>
@@ -280,13 +292,13 @@ const LOCAL_COPY = {
 <template>
   <div class="provider-configuration">
     <div class="section-heading">
-      <h2>{{ copy('options.providers') }}</h2>
+      <h2>{{ copy('options.provider.heading') }}</h2>
       <span class="status-mark" :data-ready="selectedProviderConfigured">
         {{ selectedProviderConfigured ? '✓' : '!' }}
       </span>
     </div>
     <p class="section-intro">
-      {{ selectedProviderConfigured ? copy('options.providerConfigured') : copy('options.providerIncomplete') }}
+      {{ selectedProviderConfigured ? copy('common.configured') : copy('common.notConfigured') }}
     </p>
 
     <div class="provider-guide">
@@ -296,7 +308,7 @@ const LOCAL_COPY = {
 
     <div class="form-grid">
       <lf-form-field
-        :label="copy('options.defaultProvider')"
+        :label="copy('options.provider.default')"
         type="select"
         :model-value="modelValue.defaultProviderId"
         :options="Object.entries(modelValue.providers).map(([id, provider]) => ({ value: id, label: provider.name }))"
@@ -304,7 +316,7 @@ const LOCAL_COPY = {
       />
       <lf-form-field
         v-if="showFallback"
-        :label="copy('options.fallbackProvider')"
+        :label="copy('options.provider.fallback')"
         type="select"
         :model-value="modelValue.fallbackProviderId"
         :options="fallbackProviderOptions"
@@ -318,7 +330,7 @@ const LOCAL_COPY = {
         v-for="field in activeProviderFields"
         :key="field.key"
         :label="field.label"
-        :type="field.type as 'text' | 'password' | 'url'"
+        :type="field.type"
         :placeholder="field.placeholder"
         :model-value="activeProvider.values[field.key] ?? ''"
         @update:model-value="updateProviderValue(field.key, String($event))"
@@ -329,14 +341,14 @@ const LOCAL_COPY = {
       <div class="form-divider"></div>
       <div class="provider-speed-controls">
         <lf-form-field
-          :label="copy('options.reasoningEffort')"
+          :label="localCopy('reasoningEffort')"
           type="select"
           :model-value="activeProvider.values.reasoningEffort ?? 'auto'"
-          :options="reasoningEffortOptions.map(item => ({ value: item, label: copy(reasoningEffortCopyKey(item)) }))"
+          :options="reasoningEffortOptions.map(item => ({ value: item, label: reasoningLabel(item) }))"
           @update:model-value="updateProviderValue('reasoningEffort', String($event))"
         />
         <lf-form-field
-          :label="copy('options.disableThinking')"
+          :label="localCopy('disableThinking')"
           type="checkbox"
           :model-value="activeProvider.values.disableThinking === 'true'"
           @update:model-value="updateProviderValue('disableThinking', String($event))"
@@ -349,13 +361,13 @@ const LOCAL_COPY = {
       <lf-button
         v-if="Object.keys(modelValue.providers).length > 1"
         :variant="pendingRemoveProviderId === modelValue.defaultProviderId ? 'danger-confirm' : 'danger'"
-        :label="pendingRemoveProviderId === modelValue.defaultProviderId ? copy('options.confirmRemoveProvider') : copy('options.removeProvider')"
+        :label="pendingRemoveProviderId === modelValue.defaultProviderId ? copy('common.confirmRemove') : copy('common.remove')"
         @click="requestRemoveProvider(modelValue.defaultProviderId)"
       />
       <div class="add-provider-area">
         <lf-button
           variant="ghost"
-          :label="copy('options.addProvider')"
+          :label="copy('options.provider.addProvider')"
           @click="showAddProviderMenu = !showAddProviderMenu"
         />
         <div v-if="showAddProviderMenu" class="add-provider-menu">
@@ -369,17 +381,17 @@ const LOCAL_COPY = {
             {{ preset.name }}
           </button>
           <button class="menu-item" type="button" @click="openCustomProviderForm">
-            {{ copy('options.customOpenAI') }}
+            {{ localCopy('customOpenAI') }}
           </button>
         </div>
       </div>
     </div>
 
     <div v-if="showCustomProviderForm" class="custom-provider-form">
-      <h3>{{ copy('options.customOpenAI') }}</h3>
+      <h3>{{ localCopy('customOpenAI') }}</h3>
       <div class="form-grid">
         <lf-form-field
-          :label="copy('options.customProviderName')"
+          :label="localCopy('customName')"
           v-model="customProviderName"
           placeholder="Ollama, LM Studio, DeepSeek…"
         />
@@ -388,10 +400,10 @@ const LOCAL_COPY = {
         <lf-form-field label="Model" v-model="customProviderModel" placeholder="qwen3" />
       </div>
       <div class="custom-provider-actions">
-        <lf-button variant="ghost" :label="copy('options.cancel')" @click="showCustomProviderForm = false" />
+        <lf-button variant="ghost" :label="copy('common.cancel')" @click="showCustomProviderForm = false" />
         <lf-button
           variant="primary"
-          :label="copy('options.addProvider')"
+          :label="copy('options.provider.addProvider')"
           :disabled="!customProviderName.trim() || !customProviderBaseUrl.trim() || !customProviderModel.trim()"
           @click="confirmCustomProvider"
         />
@@ -401,12 +413,12 @@ const LOCAL_COPY = {
     <div class="form-divider"></div>
     <div class="connection-test">
       <div>
-        <strong>{{ copy('options.testConnection') }}</strong>
-        <p>{{ copy('options.connectionTestDescription') }}</p>
+        <strong>{{ copy('options.provider.test') }}</strong>
+        <p>{{ copy('options.provider.testHint') }}</p>
       </div>
       <lf-button
         variant="test"
-        :label="testingConnection ? copy('options.testingConnection') : copy('options.testConnection')"
+        :label="testingConnection ? copy('options.provider.testing') : copy('options.provider.test')"
         :disabled="testingConnection"
         @click="testConnection"
       />
@@ -424,16 +436,16 @@ const LOCAL_COPY = {
       <div class="form-divider"></div>
       <div class="settings-group settings-group--compact">
         <div class="settings-group__intro">
-          <h3>{{ copy('options.performance') }}</h3>
-          <p>{{ copy('options.performanceDescription') }}</p>
+          <h3>{{ copy('options.provider.concurrency') }}</h3>
+          <p>{{ localCopy('concurrencyDesc') }}</p>
         </div>
         <div class="form-grid form-grid--single">
           <lf-form-field
-            :label="copy('options.translationConcurrency')"
+            :label="copy('options.provider.concurrencyLabel')"
             type="number"
             :model-value="modelValue.translationConcurrency"
             :min="1"
-            :max="6"
+            :max="8"
             :step="1"
             @update:model-value="commit(settings => settings.translationConcurrency = Number($event))"
           />
@@ -565,6 +577,7 @@ const LOCAL_COPY = {
 
 .connection-test {
   align-items: flex-start;
+  flex-wrap: wrap;
 }
 
 .connection-test p {
@@ -572,7 +585,7 @@ const LOCAL_COPY = {
 }
 
 .connection-result {
-  max-width: 280px;
+  width: 100%;
   color: var(--lf-danger, #a33a2b) !important;
 }
 

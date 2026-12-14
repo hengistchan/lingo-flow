@@ -1,760 +1,541 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import LfButton from '../../src/ui/LfButton.vue'
-import LfLanguagePair from '../../src/ui/LfLanguagePair.vue'
+import { DEFAULT_SETTINGS, isDomainExcluded, normalizeDomain } from '../../src/core/settings'
 import {
+  getDomain,
   getLanguageLabel,
   getTargetLanguageOptions,
   resolveUiLocale,
-  t,
   sendChromeMessage,
-} from '@lingoflow/shared'
+  sendTabMessage,
+  t,
+  type MessageKey,
+} from '../../src/core/shared'
 import type {
-  MessageResponse,
-  PageTranslationProgress,
+  AppSettings,
+  PageDisplayMode,
+  PageTranslationStatus,
   SettingsSummary,
   UiLocale,
-} from '@lingoflow/types'
+} from '../../src/core/types'
+import { hasRuntimeApi } from '../../src/provider-access'
+import LfButton from '../../src/ui/LfButton.vue'
 import {
-  isTranslationSessionActive,
-  shouldRetryFailedBlocks,
-  shouldSuggestPageRule,
+  formatPopupStatusText,
+  formatPrimaryActionLabel,
+  isTranslatableUrl,
+  resolvePopupPrimaryAction,
 } from './popup-state'
 
-const extensionApiAvailable = ref(hasExtensionPageApi())
-const uiLocale = ref<UiLocale>(resolveUiLocale(globalThis.navigator?.language))
 const summary = ref<SettingsSummary>({
-  sourceLang: 'auto',
-  targetLang: 'zh-Hans',
-  interfaceLocale: 'auto',
-  uiTheme: 'system',
-  providerId: 'google-free-translate',
-  providerName: 'Google Translate Free (experimental)',
-  providerConfigured: !extensionApiAvailable.value,
-})
-const progress = ref<PageTranslationProgress>(idleProgress())
-const pendingTargetLang = ref(summary.value.targetLang)
-const targetSelectionTouched = ref(false)
-const busyAction = ref<'starting' | 'stopping' | 'retrying' | 'clearing' | 'cache' | null>(null)
-const initializing = ref(extensionApiAvailable.value)
-const actionFailed = ref(false)
-const contentInjected = ref(false)
-const activeTabId = ref<number>()
-const isDarkMode = ref(resolveInitialDarkMode())
-const cacheMessage = ref('')
-let pollTimer: number | undefined
-
-const targetLanguages = getTargetLanguageOptions()
-const busy = computed(() => busyAction.value !== null)
-const sessionActive = computed(() => isTranslationSessionActive(progress.value))
-const shouldRetryFailed = computed(() => (
-  shouldRetryFailedBlocks(progress.value, pendingTargetLang.value)
-))
-const targetLanguageName = computed(() => getLanguageLabel(pendingTargetLang.value, uiLocale.value))
-const hasTranslations = computed(() => progress.value.translatedBlocks > 0)
-const showRuleSuggestion = computed(() => shouldSuggestPageRule(progress.value))
-const statusLabel = computed(() => {
-  if (!summary.value.providerConfigured) return copy('popup.providerNotConfigured')
-  if (progress.value.status === 'translating') return copy('popup.translating')
-  if (progress.value.status === 'cancelling') return copy('popup.cancelling')
-  if (progress.value.status === 'cancelled') return copy('popup.cancelled')
-  if (progress.value.status === 'done') return copy('popup.complete')
-  if (progress.value.status === 'partial') return copy('popup.partial')
-  if (progress.value.status === 'failed') return copy('popup.failed')
-  return copy('popup.ready')
-})
-const primaryActionLabel = computed(() => {
-  if (busyAction.value === 'retrying') return copy('popup.retryingFailed')
-  if (shouldRetryFailed.value) return copy('popup.retryFailed')
-  if (busyAction.value === 'starting' || progress.value.status === 'translating') {
-    return copy('popup.translatingTo', { language: targetLanguageName.value })
-  }
-  if (hasTranslations.value) {
-    return copy('popup.translateAgain', { language: targetLanguageName.value })
-  }
-  return copy('popup.translateTo', { language: targetLanguageName.value })
-})
-const loading = computed(() => initializing.value || (
-  busyAction.value === 'starting' && progress.value.status === 'idle'
-))
-const completion = computed(() => {
-  if (progress.value.totalBlocks === 0) return 0
-  return Math.round(((progress.value.translatedBlocks + progress.value.failedBlocks) / progress.value.totalBlocks) * 100)
-})
-const userMessage = computed(() => {
-  if (progress.value.messageCode === 'no_readable_text') return copy('popup.noReadableText')
-  if (progress.value.status === 'failed' || actionFailed.value) return copy('popup.genericFailure')
-  return ''
+  uiLanguage: DEFAULT_SETTINGS.uiLanguage,
+  uiTheme: DEFAULT_SETTINGS.uiTheme,
+  sourceLang: DEFAULT_SETTINGS.sourceLang,
+  targetLang: DEFAULT_SETTINGS.targetLang,
+  providerId: DEFAULT_SETTINGS.defaultProviderId,
+  providerName: 'Google Translate Free',
+  providerConfigured: true,
+  displayMode: DEFAULT_SETTINGS.displayMode,
+  dynamicTranslation: DEFAULT_SETTINGS.dynamicTranslation,
+  showFloatingWidget: DEFAULT_SETTINGS.showFloatingWidget,
+  cacheEnabled: DEFAULT_SETTINGS.cacheEnabled,
+  excludedDomains: [],
 })
 
-function onProgressUpdate(
-  message: { type?: string; payload?: PageTranslationProgress },
-  sender: chrome.runtime.MessageSender,
-) {
-  if (
-    activeTabId.value !== undefined &&
-    sender.tab?.id !== undefined &&
-    sender.tab.id !== activeTabId.value
-  ) {
-    return
-  }
-  if (message?.type === 'page/progressUpdate' && message.payload) {
-    progress.value = { ...message.payload }
-    if (!targetSelectionTouched.value && message.payload.status !== 'idle') {
-      pendingTargetLang.value = message.payload.targetLang
-    }
-  }
-}
+const pageStatus = ref<PageTranslationStatus | null>(null)
+const selectedTargetLang = ref(DEFAULT_SETTINGS.targetLang)
+const targetManuallyChanged = ref(false)
+const activeTabId = ref<number | undefined>()
+const activeTabUrl = ref<string | undefined>()
+const busy = ref(false)
+let pollTimer: ReturnType<typeof setInterval> | undefined
 
-onMounted(() => {
-  if (!extensionApiAvailable.value) return
-
-  chrome.runtime.onMessage.addListener(onProgressUpdate)
-  void initialize()
-  pollTimer = window.setInterval(refreshStatus, 3000)
+const locale = computed<UiLocale>(() => {
+  if (summary.value.uiLanguage === 'en' || summary.value.uiLanguage === 'zh-Hans') {
+    return summary.value.uiLanguage
+  }
+  return resolveUiLocale(globalThis.navigator?.language)
 })
 
-onUnmounted(() => {
-  chrome.runtime.onMessage.removeListener(onProgressUpdate)
-  if (pollTimer) window.clearInterval(pollTimer)
-})
+const activeDomain = computed(() => (activeTabUrl.value ? getDomain(activeTabUrl.value) : ''))
+const pageSupported = computed(() => !activeTabUrl.value || isTranslatableUrl(activeTabUrl.value))
+const isExcluded = computed(() =>
+  activeDomain.value ? isDomainExcluded(activeDomain.value, summary.value.excludedDomains) : false,
+)
+const isTranslating = computed(() => pageStatus.value?.status === 'translating')
+const hasTranslations = computed(
+  () => Boolean(pageStatus.value && pageStatus.value.status !== 'idle'),
+)
+const activeDisplayMode = computed<PageDisplayMode>(
+  () => pageStatus.value?.displayMode ?? summary.value.displayMode,
+)
+const primaryAction = computed(() =>
+  resolvePopupPrimaryAction(pageStatus.value, selectedTargetLang.value),
+)
+const primaryButtonLabel = computed(() =>
+  formatPrimaryActionLabel(primaryAction.value, selectedTargetLang.value, locale.value),
+)
+const statusText = computed(() =>
+  formatPopupStatusText(pageStatus.value, isExcluded.value, pageSupported.value, locale.value),
+)
+const targetOptions = computed(() =>
+  getTargetLanguageOptions().map(option => ({
+    code: option.code,
+    label: getLanguageLabel(option.code, locale.value),
+  })),
+)
 
-async function initialize() {
-  initializing.value = true
-  try {
-    summary.value = await sendChromeMessage<SettingsSummary>({ type: 'settings/getSummary' })
-    if (summary.value.interfaceLocale !== 'auto') {
-      uiLocale.value = summary.value.interfaceLocale
-    }
-    if (summary.value.uiTheme === 'dark') {
-      isDarkMode.value = true
-    } else if (summary.value.uiTheme === 'light') {
-      isDarkMode.value = false
-    }
-    applyTheme(isDarkMode.value)
-    pendingTargetLang.value = summary.value.targetLang
-    targetSelectionTouched.value = false
-    contentInjected.value = false
-    await refreshStatus()
-  } catch {
-    actionFailed.value = true
-  } finally {
-    initializing.value = false
-  }
+function copy(key: MessageKey, params?: Record<string, string | number>): string {
+  return t(locale.value, key, params)
 }
 
-async function translatePage() {
-  if (!summary.value.providerConfigured) {
-    await openSettings()
-    return
-  }
-  if (!extensionApiAvailable.value) return
-
-  busyAction.value = 'starting'
-  actionFailed.value = false
-
-  try {
-    const tab = await getActiveTab()
-    await ensureContentRuntime(tab.id)
-    progress.value = await sendTabMessage<PageTranslationProgress>(tab.id, {
-      type: 'page/startTranslation',
-      payload: { targetLang: pendingTargetLang.value },
-    })
-    contentInjected.value = true
-    closePopupWindow()
-  } catch {
-    actionFailed.value = true
-    progress.value.status = 'failed'
-  } finally {
-    busyAction.value = null
-  }
-}
-
-async function stopTranslation() {
-  if (!extensionApiAvailable.value || !sessionActive.value) return
-
-  busyAction.value = 'stopping'
-  actionFailed.value = false
-  progress.value.status = 'cancelling'
-
-  try {
-    const tab = await getActiveTab()
-    progress.value = await sendTabMessage<PageTranslationProgress>(tab.id, {
-      type: 'page/cancelTranslation',
-    })
-  } catch {
-    actionFailed.value = true
-    await refreshStatus()
-  } finally {
-    busyAction.value = null
-  }
-}
-
-async function retryFailedTranslation() {
-  if (!extensionApiAvailable.value || !shouldRetryFailed.value) return
-
-  busyAction.value = 'retrying'
-  actionFailed.value = false
-
-  try {
-    const tab = await getActiveTab()
-    progress.value = await sendTabMessage<PageTranslationProgress>(tab.id, {
-      type: 'page/retryFailedTranslation',
-    })
-    closePopupWindow()
-  } catch {
-    actionFailed.value = true
-  } finally {
-    busyAction.value = null
-  }
-}
-
-async function clearTranslation() {
-  if (!extensionApiAvailable.value) return
-
-  busyAction.value = 'clearing'
-  actionFailed.value = false
-
-  try {
-    const tab = await getActiveTab()
-    await ensureContentRuntime(tab.id)
-    await sendTabMessage(tab.id, {
-      type: 'page/setDynamicTranslation',
-      payload: { enabled: false },
-    })
-    progress.value = await sendTabMessage<PageTranslationProgress>(tab.id, { type: 'page/clear' })
-  } catch {
-    actionFailed.value = true
-  } finally {
-    busyAction.value = null
-  }
-}
-
-async function clearSiteCache() {
-  if (!extensionApiAvailable.value) return
-
-  busyAction.value = 'cache'
-  cacheMessage.value = ''
-
-  try {
-    const tab = await getActiveTab()
-    const domain = tab.url ? new URL(tab.url).hostname : ''
-    if (!domain) throw new Error('No current website is available.')
-    await sendChromeMessage({ type: 'cache/clearByDomain', payload: { domain } })
-    await ensureContentRuntime(tab.id)
-    await sendTabMessage(tab.id, { type: 'page/clearCache' })
-    cacheMessage.value = copy('popup.siteCacheCleared')
-    setTimeout(() => { cacheMessage.value = '' }, 5000)
-  } catch {
-    cacheMessage.value = copy('popup.siteCacheFailed')
-    setTimeout(() => { cacheMessage.value = '' }, 5000)
-  } finally {
-    busyAction.value = null
-  }
-}
-
-async function refreshStatus() {
-  try {
-    const tab = await getActiveTab()
-    if (!contentInjected.value) {
-      await ensureContentRuntime(tab.id)
-      contentInjected.value = true
-    }
-    const nextProgress = await sendTabMessage<PageTranslationProgress>(tab.id, { type: 'page/status' })
-    progress.value = nextProgress
-    if (!targetSelectionTouched.value && nextProgress.status !== 'idle') {
-      pendingTargetLang.value = nextProgress.targetLang
-    }
-  } catch {
-    contentInjected.value = false
-    progress.value = idleProgress()
-  }
-}
-
-async function openSettings() {
-  const openOptionsPage = getPreviewSafeChrome().runtime?.openOptionsPage
-
-  if (typeof openOptionsPage === 'function') {
-    await openOptionsPage()
-    return
-  }
-
-  window.location.href = 'options.html'
-}
-
-async function openDetails() {
-  await openOptionsAt('options.html?section=siteRules')
-}
-
-async function openRuleCapture() {
-  if (!extensionApiAvailable.value) {
-    window.location.href = 'options.html?section=siteRules&adapt=content-root'
-    return
-  }
-
-  try {
-    const tab = await getActiveTab()
-    const url = chrome.runtime.getURL(
-      `options.html?section=siteRules&adapt=content-root&targetTabId=${tab.id}`,
-    )
-    await chrome.tabs.create({ url })
-    closePopupWindow()
-  } catch {
-    actionFailed.value = true
-  }
-}
-
-async function openOptionsAt(path: string) {
-  const chromeApi = getPreviewSafeChrome()
-  if (
-    typeof chromeApi.runtime?.getURL === 'function' &&
-    typeof chromeApi.tabs?.create === 'function'
-  ) {
-    await chromeApi.tabs.create({ url: chromeApi.runtime.getURL(path) })
-    return
-  }
-  window.location.href = path
-}
-
-function resolveInitialDarkMode(): boolean {
-  return window.matchMedia('(prefers-color-scheme: dark)').matches
-}
-
-function applyTheme(dark: boolean) {
+function applyTheme(theme: SettingsSummary['uiTheme']): void {
   const root = document.documentElement
   root.classList.remove('dark', 'light')
-  root.classList.add(dark ? 'dark' : 'light')
+  if (theme === 'dark' || theme === 'light') {
+    root.classList.add(theme)
+  }
 }
 
-function toggleDarkMode() {
-  isDarkMode.value = !isDarkMode.value
-  applyTheme(isDarkMode.value)
-  const theme = isDarkMode.value ? 'dark' : 'light'
-  summary.value.uiTheme = theme
-  sendChromeMessage({ type: 'settings/saveTheme', payload: { theme } }).catch(() => {})
-}
+async function loadState(): Promise<void> {
+  if (!hasRuntimeApi()) return
 
-async function getActiveTab(): Promise<chrome.tabs.Tab & { id: number }> {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-  if (!tab?.id) throw new Error('No active tab is available.')
-  activeTabId.value = tab.id
-  return tab as chrome.tabs.Tab & { id: number }
-}
-
-function closePopupWindow() {
-  window.close()
-}
-
-async function ensureContentRuntime(tabId: number) {
   try {
+    const loaded = await sendChromeMessage<SettingsSummary>({ type: 'settings/getSummary' })
+    summary.value = loaded
+    applyTheme(loaded.uiTheme)
+    if (!targetManuallyChanged.value) {
+      selectedTargetLang.value = loaded.targetLang
+    }
+  } catch {
+    // Keep defaults in preview mode
+  }
+
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+    activeTabId.value = tab?.id
+    activeTabUrl.value = tab?.url
+    if (tab?.id !== undefined && isTranslatableUrl(tab.url)) {
+      await refreshPageStatus(tab.id)
+    }
+  } catch {
+    // Tabs API unavailable in standalone preview
+  }
+}
+
+async function refreshPageStatus(tabId: number): Promise<void> {
+  try {
+    const status = await sendTabMessage<PageTranslationStatus>(tabId, { type: 'page/status' })
+    pageStatus.value = status
+    if (status.status !== 'idle' && !targetManuallyChanged.value) {
+      selectedTargetLang.value = status.targetLang
+    }
+  } catch {
+    // Content script not yet injected on this tab
+  }
+}
+
+async function ensureContentScript(tabId: number): Promise<void> {
+  try {
+    await sendTabMessage<PageTranslationStatus>(tabId, { type: 'page/status' })
+  } catch {
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ['lingoflow-content.js'],
     })
-    await ensureInspectorBridge(tabId)
-  } catch (firstError) {
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ['content-scripts/content.js'],
+  }
+}
+
+async function handlePrimaryAction(): Promise<void> {
+  if (busy.value) return
+  if (!hasRuntimeApi() || activeTabId.value === undefined) return
+
+  const tabId = activeTabId.value
+  const action = primaryAction.value
+  busy.value = true
+
+  try {
+    await ensureContentScript(tabId)
+    if (action === 'stop') {
+      pageStatus.value = await sendTabMessage<PageTranslationStatus>(tabId, {
+        type: 'page/cancelTranslation',
       })
-      await ensureInspectorBridge(tabId)
-    } catch {
-      throw firstError
+      return
     }
+    if (action === 'retry') {
+      await sendTabMessage<PageTranslationStatus>(tabId, { type: 'page/retryFailed' })
+      window.close()
+      return
+    }
+
+    await sendTabMessage<PageTranslationStatus>(tabId, {
+      type: 'page/startTranslation',
+      payload: {
+        targetLang: selectedTargetLang.value,
+        displayMode: activeDisplayMode.value,
+      },
+    })
+    window.close()
+  } catch {
+    await refreshPageStatus(tabId)
+  } finally {
+    busy.value = false
   }
 }
 
-async function ensureInspectorBridge(tabId: number) {
-  const {
-    installDevInspectorPageBridge,
-    LINGOFLOW_INSPECT_REQUEST,
-    LINGOFLOW_INSPECT_RESPONSE,
-  } = await import('../../src/dev-inspector')
-
-  await chrome.scripting.executeScript({
-    target: { tabId },
-    world: 'MAIN',
-    func: installDevInspectorPageBridge,
-    args: [LINGOFLOW_INSPECT_REQUEST, LINGOFLOW_INSPECT_RESPONSE],
-  })
-}
-
-async function sendTabMessage<T>(tabId: number, message: unknown): Promise<T> {
-  const response = (await chrome.tabs.sendMessage(tabId, message)) as MessageResponse<T>
-  if (!response?.ok) throw new Error(response?.error?.message ?? 'Page message failed.')
-  return response.data
-}
-
-function copy(key: Parameters<typeof t>[1], variables?: Record<string, string | number>) {
-  return t(uiLocale.value, key, variables)
-}
-
-function onTargetChange(value: string) {
-  pendingTargetLang.value = value
-  targetSelectionTouched.value = true
-}
-
-function idleProgress(): PageTranslationProgress {
-  return {
-    status: 'idle',
-    sourceLang: 'auto',
-    targetLang: summary.value?.targetLang ?? 'zh-Hans',
-    totalBlocks: 0,
-    translatedBlocks: 0,
-    cacheHits: 0,
-    failedBlocks: 0,
-    cancelledBlocks: 0,
-    retryableBlocks: 0,
+async function handleDisplayMode(mode: PageDisplayMode): Promise<void> {
+  summary.value = { ...summary.value, displayMode: mode }
+  if (!hasRuntimeApi() || activeTabId.value === undefined || !hasTranslations.value) return
+  try {
+    pageStatus.value = await sendTabMessage<PageTranslationStatus>(activeTabId.value, {
+      type: 'page/setDisplayMode',
+      payload: { mode },
+    })
+  } catch {
+    // Ignore if content script inactive
   }
 }
 
-function hasExtensionPageApi() {
-  const chromeApi = getPreviewSafeChrome()
-
-  return Boolean(
-    typeof chromeApi.runtime?.sendMessage === 'function' &&
-      typeof chromeApi.tabs?.query === 'function' &&
-      typeof chromeApi.tabs.sendMessage === 'function' &&
-      typeof chromeApi.scripting?.executeScript === 'function',
-  )
+async function handleDynamicToggle(event: Event): Promise<void> {
+  const enabled = (event.target as HTMLInputElement).checked
+  summary.value = { ...summary.value, dynamicTranslation: enabled }
+  if (!hasRuntimeApi() || activeTabId.value === undefined || !hasTranslations.value) return
+  try {
+    pageStatus.value = await sendTabMessage<PageTranslationStatus>(activeTabId.value, {
+      type: 'page/setDynamicTranslation',
+      payload: { enabled },
+    })
+  } catch {
+    // Ignore
+  }
 }
 
-function getPreviewSafeChrome() {
-  return (globalThis as {
-    chrome?: {
-      runtime?: {
-        getURL?: (path: string) => string
-        openOptionsPage?: () => Promise<void> | void
-        sendMessage?: unknown
-      }
-      scripting?: {
-        executeScript?: unknown
-      }
-      tabs?: {
-        create?: (properties: { url: string }) => Promise<unknown>
-        query?: unknown
-        sendMessage?: unknown
-      }
+async function handleToggleExcludeSite(): Promise<void> {
+  if (!hasRuntimeApi() || !activeDomain.value) return
+  try {
+    const fullSettings = await sendChromeMessage<AppSettings>({ type: 'settings/get' })
+    const domain = normalizeDomain(activeDomain.value)
+    const nextExcluded = isExcluded.value
+      ? fullSettings.excludedDomains.filter(item => normalizeDomain(item) !== domain)
+      : [...fullSettings.excludedDomains, domain]
+
+    const saved = await sendChromeMessage<AppSettings>({
+      type: 'settings/save',
+      payload: { settings: { ...fullSettings, excludedDomains: nextExcluded } },
+    })
+    summary.value = { ...summary.value, excludedDomains: saved.excludedDomains }
+
+    if (!isExcluded.value && activeTabId.value !== undefined && hasTranslations.value) {
+      pageStatus.value = await sendTabMessage<PageTranslationStatus>(activeTabId.value, {
+        type: 'page/clear',
+      })
     }
-  }).chrome ?? {}
+  } catch {
+    // Ignore
+  }
 }
+
+async function handleClearTranslation(): Promise<void> {
+  if (!hasRuntimeApi() || activeTabId.value === undefined) return
+  try {
+    pageStatus.value = await sendTabMessage<PageTranslationStatus>(activeTabId.value, {
+      type: 'page/clear',
+    })
+  } catch {
+    // Ignore
+  }
+}
+
+async function handleClearSiteCache(): Promise<void> {
+  if (!hasRuntimeApi() || !activeDomain.value) return
+  try {
+    await sendChromeMessage({
+      type: 'translation-cache/clear',
+      payload: { domain: activeDomain.value },
+    })
+  } catch {
+    // Ignore
+  }
+}
+
+function openSettings(): void {
+  if (typeof globalThis.chrome?.runtime?.openOptionsPage === 'function') {
+    void chrome.runtime.openOptionsPage()
+    return
+  }
+  window.location.href = '/options.html'
+}
+
+function onTargetChange(event: Event): void {
+  targetManuallyChanged.value = true
+  selectedTargetLang.value = (event.target as HTMLSelectElement).value
+}
+
+onMounted(() => {
+  void loadState()
+  pollTimer = setInterval(() => {
+    if (activeTabId.value !== undefined && pageStatus.value?.status === 'translating') {
+      void refreshPageStatus(activeTabId.value)
+    }
+  }, 500)
+})
+
+onUnmounted(() => {
+  if (pollTimer) clearInterval(pollTimer)
+})
 </script>
 
 <template>
   <main class="popup">
-    <header class="header">
-      <h1>LingoFlow</h1>
-      <div class="header-actions">
-        <button
-          class="icon-button"
-          :aria-label="copy('popup.toggleDarkMode')"
-          :title="copy('popup.toggleDarkMode')"
-          @click="toggleDarkMode"
-        >
-          <svg v-if="isDarkMode" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-          </svg>
-          <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="5" />
-            <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
-          </svg>
-        </button>
-        <button
-          class="icon-button"
-          :aria-label="copy('popup.settings')"
-          :title="copy('popup.settings')"
-          @click="openSettings"
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-          </svg>
-        </button>
+    <header class="popup__header">
+      <div class="popup__brand">
+        <h1>{{ copy('app.name') }}</h1>
+        <p class="status">{{ statusText }}</p>
       </div>
+      <lf-button variant="ghost" :label="copy('common.settings')" @click="openSettings" />
     </header>
 
-    <p class="status" aria-live="polite">{{ statusLabel }}</p>
-
-    <section v-if="loading" class="loading-indicator" role="status" aria-live="polite" aria-busy="true">
-      <span class="reading-sweep" aria-hidden="true"><span></span></span>
-      <p>{{ copy('popup.loading') }}</p>
+    <section v-if="!summary.providerConfigured" class="popup__notice">
+      <p>{{ copy('popup.providerMissing') }}</p>
+      <lf-button variant="primary" :label="copy('popup.openSettings')" @click="openSettings" />
     </section>
 
-    <lf-language-pair
-      :source-label="copy('popup.autoDetect')"
-      :target-label="targetLanguageName"
-      :target-select-label="copy('popup.targetLanguage')"
-      :current-target="pendingTargetLang"
-      :options="targetLanguages.map(l => ({ value: l.code, label: getLanguageLabel(l.code, uiLocale) }))"
-      :disabled="busy || sessionActive"
-      @update:target="onTargetChange"
-    />
+    <section v-else class="popup__body">
+      <p class="popup__hint">{{ copy('popup.autoDetect') }}</p>
 
-    <div
-      v-if="sessionActive"
-      :class="['progress-line', progress.status === 'cancelling' && 'progress-line--cancelling']"
-    >
-      <div class="progress-fill" :style="{ width: `${completion}%` }" />
-    </div>
+      <label class="popup__field">
+        <span>{{ copy('popup.targetLanguage') }}</span>
+        <select
+          :aria-label="copy('popup.targetLanguage')"
+          :value="selectedTargetLang"
+          :disabled="isTranslating"
+          @change="onTargetChange"
+        >
+          <option v-for="option in targetOptions" :key="option.code" :value="option.code">
+            {{ option.label }}
+          </option>
+        </select>
+      </label>
 
-    <div class="progress-stats" v-if="sessionActive">
-      <span>{{ copy('popup.progress') }} {{ progress.translatedBlocks + progress.failedBlocks }}/{{ progress.totalBlocks }}</span>
-      <span>{{ completion }}%</span>
-    </div>
-
-    <section v-else-if="summary.providerConfigured && progress.status !== 'idle'" class="result-summary">
-      <span>{{ statusLabel }}</span>
-      <span>{{ progress.translatedBlocks }}/{{ progress.totalBlocks }}</span>
-    </section>
-
-    <p v-if="userMessage" class="message" aria-live="polite">{{ userMessage }}</p>
-    <p v-if="cacheMessage" class="message" aria-live="polite">{{ cacheMessage }}</p>
-
-    <div v-if="hasTranslations || progress.status === 'failed'" class="diagnostics-affordance">
-      <button class="diagnostics-link" type="button" @click="openDetails">
-        {{ copy('popup.viewDetails') }}
-      </button>
-      <template v-if="showRuleSuggestion">
-        <span class="diagnostics-divider" aria-hidden="true">·</span>
-        <button class="rule-suggestion" type="button" @click="openRuleCapture">
-          {{ copy('popup.addPageRule') }}
-          <span aria-hidden="true">→</span>
-        </button>
-      </template>
-    </div>
-
-    <div class="actions">
-      <lf-button
-        v-if="sessionActive"
-        variant="stop"
-        full-width
-        :label="progress.status === 'cancelling' ? copy('popup.cancelling') : copy('popup.stopTranslation')"
-        :disabled="progress.status === 'cancelling' || busyAction === 'stopping'"
-        @click="stopTranslation"
-      />
-      <lf-button
-        v-else-if="summary.providerConfigured"
-        variant="primary"
-        full-width
-        :label="primaryActionLabel"
-        :disabled="busy"
-        @click="shouldRetryFailed ? retryFailedTranslation() : translatePage()"
-      />
-      <lf-button
-        v-else
-        variant="primary"
-        full-width
-        :label="copy('popup.configureProvider')"
-        @click="openSettings"
-      />
-      <div v-if="hasTranslations" class="secondary-actions">
+      <div class="popup__actions">
         <lf-button
-          variant="ghost"
-          :label="copy('popup.clearTranslation')"
-          :disabled="busy"
-          @click="clearTranslation"
-        />
-        <lf-button
-          variant="ghost"
-          :label="copy('popup.clearSiteCache')"
-          :disabled="busy"
-          @click="clearSiteCache"
+          class="popup__primary-btn"
+          :variant="primaryAction === 'stop' ? 'danger' : 'primary'"
+          :label="primaryButtonLabel"
+          :disabled="busy || !pageSupported || isExcluded"
+          @click="handlePrimaryAction"
         />
       </div>
-    </div>
+
+      <p
+        v-if="pageStatus && pageStatus.totalBlocks > 0"
+        class="result-summary"
+      >
+        {{ copy('popup.progress', { translated: pageStatus.translatedBlocks, total: pageStatus.totalBlocks }) }}
+      </p>
+
+      <div v-if="hasTranslations" class="popup__modes" role="group" :aria-label="copy('popup.displayMode')">
+        <button
+          type="button"
+          class="mode-btn"
+          :aria-pressed="activeDisplayMode === 'bilingual'"
+          @click="handleDisplayMode('bilingual')"
+        >
+          {{ copy('popup.mode.bilingual') }}
+        </button>
+        <button
+          type="button"
+          class="mode-btn"
+          :aria-pressed="activeDisplayMode === 'translation-only'"
+          @click="handleDisplayMode('translation-only')"
+        >
+          {{ copy('popup.mode.translationOnly') }}
+        </button>
+        <button
+          type="button"
+          class="mode-btn"
+          :aria-pressed="activeDisplayMode === 'original'"
+          @click="handleDisplayMode('original')"
+        >
+          {{ copy('popup.mode.original') }}
+        </button>
+      </div>
+
+      <div v-if="hasTranslations" class="popup__secondary">
+        <label class="popup__toggle">
+          <input
+            type="checkbox"
+            :checked="pageStatus?.dynamicTranslation ?? summary.dynamicTranslation"
+            @change="handleDynamicToggle"
+          />
+          <span>{{ copy('popup.dynamicTranslation') }}</span>
+        </label>
+
+        <div class="popup__footer-actions">
+          <lf-button variant="ghost" :label="copy('popup.clear')" @click="handleClearTranslation" />
+          <lf-button
+            v-if="activeDomain && summary.cacheEnabled"
+            variant="ghost"
+            :label="copy('popup.clearSiteCache')"
+            @click="handleClearSiteCache"
+          />
+        </div>
+      </div>
+
+      <div v-if="activeDomain && pageSupported" class="popup__site">
+        <button type="button" class="link-btn" @click="handleToggleExcludeSite">
+          {{ isExcluded ? copy('popup.includeSite', { domain: activeDomain }) : copy('popup.excludeSite', { domain: activeDomain }) }}
+        </button>
+      </div>
+    </section>
   </main>
 </template>
 
 <style scoped>
 .popup {
-  width: 320px;
   box-sizing: border-box;
-  padding: 20px;
+  width: min(340px, 100vw);
+  padding: 16px;
   background: var(--lf-paper);
+  color: var(--lf-ink);
+  font-family: var(--lf-font-sans);
 }
 
-.header {
+.popup__header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  margin-bottom: 4px;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--lf-rule);
 }
 
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-h1 {
+.popup__brand h1 {
   margin: 0;
   font-family: var(--lf-font-serif);
-  font-size: 16px;
-  font-weight: 400;
-  line-height: 1.2;
+  font-size: 18px;
+  font-weight: 600;
 }
 
 .status {
-  margin: 0 0 20px;
-  color: var(--lf-whisper);
+  margin: 4px 0 0;
+  color: var(--lf-muted);
   font-size: 12px;
 }
 
-.icon-button {
-  width: 34px;
-  min-height: 34px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--lf-whisper);
-  cursor: pointer;
-  transition: color 0.15s;
+.popup__body,
+.popup__notice {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
 }
 
-.icon-button:hover {
-  color: var(--lf-ghost);
+.popup__hint {
+  margin: 0;
+  color: var(--lf-muted);
+  font-size: 12px;
 }
 
-.progress-line {
-  height: 2px;
-  margin-top: 20px;
-  background: var(--lf-rule);
-  overflow: hidden;
+.popup__field {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--lf-muted);
 }
 
-.progress-fill {
-  height: 100%;
-  background: var(--lf-accent);
-  transition: width 0.3s ease;
+.popup__field select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--lf-rule);
+  border-radius: var(--lf-radius-sm);
+  background: var(--lf-paper);
+  color: var(--lf-ink);
+  font: inherit;
+  font-size: 13px;
 }
 
-.progress-line--cancelling .progress-fill {
-  background: var(--lf-danger-confirm);
-  opacity: 0.72;
-  transition: none;
-}
-
-.progress-stats {
+.popup__actions {
   display: flex;
-  justify-content: space-between;
-  margin-top: 8px;
-  color: var(--lf-whisper);
-  font-size: 12px;
+  width: 100%;
+}
+
+.popup__primary-btn {
+  width: 100%;
 }
 
 .result-summary {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 20px;
-  padding: 12px 0;
-  border-top: 1px solid var(--lf-rule);
-  border-bottom: 1px solid var(--lf-rule);
+  margin: 0;
+  color: var(--lf-muted);
   font-size: 12px;
-  color: var(--lf-ghost);
+  font-variant-numeric: tabular-nums;
 }
 
-.message {
-  margin-top: 12px;
-  color: var(--lf-accent);
-  font-size: 12px;
-  line-height: 1.45;
+.popup__modes {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--lf-rule);
+  border-radius: var(--lf-radius-sm);
+  background: color-mix(in srgb, var(--lf-margin) 55%, var(--lf-paper));
 }
 
-.actions {
-  margin-top: 20px;
-}
-
-.secondary-actions {
-  display: flex;
-  gap: 12px;
-  margin-top: 12px;
-}
-
-.secondary-actions :deep(.lf-btn) {
-  flex: 1 1 0;
-  min-width: 0;
-  padding-inline: 10px;
-  line-height: 1.25;
-  white-space: normal;
-}
-
-.loading-indicator {
-  margin: 0 0 14px;
-  padding: 10px 0 2px;
-  color: var(--lf-ghost);
-  font-size: 12px;
-}
-
-.loading-indicator p {
-  margin: 7px 0 0;
-}
-
-.reading-sweep {
-  position: relative;
-  display: block;
-  height: 2px;
-  overflow: hidden;
-  background: var(--lf-rule);
-}
-
-.reading-sweep span {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 42%;
-  background: var(--lf-accent);
-  animation: reading-sweep 0.9s ease-in-out infinite;
-}
-
-@keyframes reading-sweep {
-  from { transform: translateX(-110%); }
-  to { transform: translateX(340%); }
-}
-
-.diagnostics-affordance {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  margin-top: 10px;
-}
-
-.diagnostics-link,
-.rule-suggestion {
-  border: none;
+.mode-btn {
+  border: 0;
+  border-radius: calc(var(--lf-radius-sm) - 2px);
+  padding: 6px 8px;
   background: transparent;
-  color: var(--lf-whisper);
-  font-family: var(--lf-font-sans);
-  font-size: 11px;
+  color: var(--lf-ink);
+  font: inherit;
+  font-size: 12px;
   cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
 
-.rule-suggestion {
-  display: inline-flex;
+.mode-btn[aria-pressed="true"] {
+  background: var(--lf-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.popup__secondary {
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--lf-rule);
+}
+
+.popup__toggle {
+  display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--lf-ink);
+  cursor: pointer;
+}
+
+.popup__footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.popup__site {
+  padding-top: 6px;
+  border-top: 1px solid var(--lf-rule);
+}
+
+.link-btn {
+  border: 0;
   padding: 0;
-  color: var(--lf-accent);
-  text-decoration: none;
+  background: transparent;
+  color: var(--lf-muted);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
-.diagnostics-divider {
-  color: var(--lf-rule);
-  font-size: 11px;
-}
-
-.diagnostics-link:hover,
-.rule-suggestion:hover {
-  color: var(--lf-ghost);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .reading-sweep span {
-    animation: none;
-    width: 100%;
-    opacity: 0.65;
-  }
+.link-btn:hover {
+  color: var(--lf-ink);
 }
 </style>

@@ -76,162 +76,6 @@ test('pointer command renders only the hovered sentence below its source block',
   }
 })
 
-test('interactive site adaptation selects, simulates, and saves a compatible local rule', async () => {
-  const server = await startFixtureServer()
-  const extension = await launchExtension({ allowLocalhost: true })
-
-  try {
-    const article = await extension.context.newPage()
-    await article.goto(server.url('article'))
-
-    const options = await extension.context.newPage()
-    const optionsErrors: string[] = []
-    const optionsConsoleErrors: string[] = []
-    options.on('pageerror', error => optionsErrors.push(error.message))
-    options.on('console', entry => {
-      if (entry.type() === 'error') optionsConsoleErrors.push(entry.text())
-    })
-    await options.goto(extension.url('options.html'))
-    await options.getByRole('button', { name: 'Site rules' }).click()
-    await options.getByRole('button', { name: 'Choose reading area' }).click()
-
-    await expect(article.locator('[data-lingoflow-rule-selection-overlay="instruction"]')).toBeVisible()
-    await article.locator('article').click()
-
-    await expect(options.getByText('Compatibility')).toBeVisible()
-    await expect(options.getByText('Compatible', { exact: true })).toBeVisible()
-    await expect(options.getByRole('button', { name: 'Save local rule' })).toBeEnabled()
-    await options.getByRole('button', { name: 'Save local rule' }).click()
-    await options.waitForTimeout(100)
-    expect(optionsConsoleErrors).toEqual([])
-    await expect(options.getByText('Rule saved')).toBeVisible()
-    expect(optionsErrors).toEqual([])
-
-    const saved = await options.evaluate(() =>
-      chrome.runtime.sendMessage({ type: 'userRules/get' }),
-    )
-    expect(saved).toMatchObject({ ok: true })
-    expect(saved.data).toHaveLength(1)
-    expect(saved.data[0]).toMatchObject({
-      source: 'user',
-      enabled: true,
-      selectors: { contentRoots: ['article'] },
-      provenance: {
-        kind: 'interactive',
-        selectionKind: 'content-root',
-        selectedSelector: 'article',
-      },
-      compatibility: {
-        status: 'compatible',
-      },
-    })
-
-    const originalRuleId = saved.data[0].id as string
-    const originalRuleCard = options.locator('.user-rule-card').filter({
-      has: options.getByText(originalRuleId, { exact: true }),
-    })
-    await originalRuleCard.getByRole('button', { name: 'Duplicate' }).click()
-    const duplicateDialog = options.getByRole('dialog')
-    await expect(duplicateDialog).toBeVisible()
-    await expect(duplicateDialog.getByLabel('Rule ID')).toHaveValue(`${originalRuleId}-copy`)
-    await duplicateDialog.getByRole('button', { name: 'Save rule' }).click()
-    await expect(duplicateDialog).toHaveCount(0)
-
-    const afterDuplicate = await options.evaluate(() =>
-      chrome.runtime.sendMessage({ type: 'userRules/get' }),
-    )
-    expect(afterDuplicate).toMatchObject({ ok: true })
-    expect(afterDuplicate.data).toHaveLength(2)
-    expect(afterDuplicate.data.map((rule: { id: string }) => rule.id)).toContain(`${originalRuleId}-copy`)
-
-    await originalRuleCard.getByRole('button', { name: 'Edit rule' }).click()
-    const editDialog = options.getByRole('dialog')
-    await expect(editDialog).toBeVisible()
-    await editDialog.getByLabel('Priority').fill('61')
-    await editDialog.getByLabel('Content root selectors (one per line)').fill('article\nmain')
-    await editDialog.getByRole('button', { name: 'Save rule' }).click()
-    await expect(editDialog).toHaveCount(0)
-
-    const afterEdit = await options.evaluate(() =>
-      chrome.runtime.sendMessage({ type: 'userRules/get' }),
-    )
-    expect(afterEdit).toMatchObject({ ok: true })
-    expect(afterEdit.data.find((rule: { id: string }) => rule.id === originalRuleId)).toMatchObject({
-      priority: 61,
-      selectors: { contentRoots: ['article', 'main'] },
-    })
-
-    const duplicateRuleCard = options.locator('.user-rule-card').filter({
-      has: options.getByText(`${originalRuleId}-copy`, { exact: true }),
-    })
-    await duplicateRuleCard.getByRole('button', { name: 'Delete' }).click()
-    await expect(duplicateRuleCard.getByRole('button', { name: 'Confirm delete rule' })).toBeVisible()
-    const afterFirstDeleteAction = await options.evaluate(() =>
-      chrome.runtime.sendMessage({ type: 'userRules/get' }),
-    )
-    expect(afterFirstDeleteAction.data).toHaveLength(2)
-    await duplicateRuleCard.getByRole('button', { name: 'Confirm delete rule' }).click()
-    await expect(duplicateRuleCard).toHaveCount(0)
-
-    const afterDelete = await options.evaluate(() =>
-      chrome.runtime.sendMessage({ type: 'userRules/get' }),
-    )
-    expect(afterDelete).toMatchObject({ ok: true })
-    expect(afterDelete.data).toHaveLength(1)
-    expect(afterDelete.data[0]).toMatchObject({ id: originalRuleId, priority: 61 })
-    expect(optionsConsoleErrors).toEqual([])
-    expect(optionsErrors).toEqual([])
-  } finally {
-    await extension.close()
-    await server.close()
-  }
-})
-
-test('terminology UI enforces exact wording and changes cache semantics', async () => {
-  const server = await startFixtureServer()
-  const extension = await launchExtension({ allowLocalhost: true })
-
-  try {
-    await configureProvider(extension, server.successProviderBaseUrl)
-
-    const options = await extension.context.newPage()
-    await options.goto(extension.url('options.html'))
-    await options.getByRole('button', { name: 'Terminology' }).click()
-    await options.getByRole('button', { name: 'New glossary' }).first().click()
-    await options.getByRole('button', { name: 'Add term' }).click()
-    await options.getByLabel('Source term').fill('AI agent')
-    await options.getByLabel('Required translation').fill('智能体')
-    const saveSettings = options.getByRole('button', { name: 'Save settings' })
-    await saveSettings.click()
-    await expect(saveSettings).toBeDisabled()
-    await options.close()
-
-    const page = await extension.context.newPage()
-    await page.goto(server.url('terminology'))
-    await injectContent(extension)
-    await translate(extension)
-    await expect(page.locator('[data-lingoflow-translation]').filter({ hasText: '智能体' })).toHaveCount(1)
-
-    const editOptions = await extension.context.newPage()
-    await editOptions.goto(extension.url('options.html'))
-    await editOptions.getByRole('button', { name: 'Terminology' }).click()
-    await editOptions.getByLabel('Required translation').fill('智能代理')
-    const saveChangedSettings = editOptions.getByRole('button', { name: 'Save settings' })
-    await saveChangedSettings.click()
-    await expect(saveChangedSettings).toBeDisabled()
-    await editOptions.close()
-
-    await page.bringToFront()
-    await clearTranslation(extension)
-    await translate(extension)
-    await expect(page.locator('[data-lingoflow-translation]').filter({ hasText: '智能代理' })).toHaveCount(1)
-    await expect(page.locator('[data-lingoflow-translation]').filter({ hasText: '智能体' })).toHaveCount(0)
-  } finally {
-    await extension.close()
-    await server.close()
-  }
-})
-
 test('docs fixture: content roots and block collection', async () => {
   const server = await startFixtureServer()
   const extension = await launchExtension({ allowLocalhost: true })
@@ -395,42 +239,6 @@ test('shadow-dom fixture: open shadow DOM content translated', async () => {
   }
 })
 
-test('spa-route fixture: route change clears stale work', async () => {
-  const server = await startFixtureServer()
-  const extension = await launchExtension({ allowLocalhost: true })
-
-  try {
-    await configureProvider(extension, server.successProviderBaseUrl)
-    const page = await extension.context.newPage()
-    await page.goto(server.url('spa-route'))
-    await injectContent(extension)
-
-    const first = await translate(extension)
-    expect(first).toMatchObject({ ok: true, data: { status: 'done' } })
-    await expect(page.locator('[data-lingoflow-translation]').first()).toBeVisible()
-
-    await page.evaluate(() => {
-      window.history.pushState({}, '', '/page-2')
-      window.dispatchEvent(new PopStateEvent('popstate'))
-    })
-    await page.waitForTimeout(600)
-
-    const result = await extension.worker.evaluate(async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-      if (!tab?.id) throw new Error('No active tab found.')
-      return chrome.tabs.sendMessage(tab.id, { type: 'page/getDiagnostics' })
-    })
-    if (result?.ok) {
-      expect(result.data.rootGeneration).toBeGreaterThanOrEqual(2)
-    }
-
-    await clearTranslation(extension)
-  } finally {
-    await extension.close()
-    await server.close()
-  }
-})
-
 test('infinite-scroll fixture: dynamic content translated once', async () => {
   const server = await startFixtureServer()
   const extension = await launchExtension({ allowLocalhost: true })
@@ -448,7 +256,7 @@ test('infinite-scroll fixture: dynamic content translated once', async () => {
     await extension.worker.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
       if (!tab?.id) throw new Error('No active tab found.')
-      await chrome.tabs.sendMessage(tab.id, { type: 'page/enableDynamicTranslation' })
+      await chrome.tabs.sendMessage(tab.id, { type: 'page/setDynamicTranslation', payload: { enabled: true } })
     })
 
     await page.evaluate(() => {
@@ -538,38 +346,6 @@ test('partially-interactive fixture: buttons and forms not translated', async ()
 
     await clearTranslation(extension)
     await expect(page.locator('[data-lingoflow-translation]')).toHaveCount(0)
-  } finally {
-    await extension.close()
-    await server.close()
-  }
-})
-
-test('diagnostics reports matched rule and counts', async () => {
-  const server = await startFixtureServer()
-  const extension = await launchExtension({ allowLocalhost: true })
-
-  try {
-    await configureProvider(extension, server.successProviderBaseUrl)
-    const page = await extension.context.newPage()
-    await page.goto(server.url('article'))
-    await injectContent(extension)
-    await translate(extension)
-
-    const result = await extension.worker.evaluate(async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
-      if (!tab?.id) throw new Error('No active tab found.')
-      return chrome.tabs.sendMessage(tab.id, { type: 'page/getDiagnostics' })
-    })
-
-    expect(result).toMatchObject({ ok: true })
-    expect(result.data.rule).toBeDefined()
-    expect(result.data.rule.id).toBeTruthy()
-    expect(result.data.rule.matchedRuleIds).toBeInstanceOf(Array)
-    expect(result.data.counts).toBeDefined()
-    expect(result.data.counts.collected).toBeGreaterThan(0)
-    expect(result.data.counts.rendered).toBeGreaterThan(0)
-
-    await clearTranslation(extension)
   } finally {
     await extension.close()
     await server.close()

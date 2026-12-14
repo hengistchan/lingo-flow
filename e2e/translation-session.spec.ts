@@ -176,7 +176,7 @@ test('cancelling one tab does not cancel or overwrite another tab session', asyn
     })
     const tabBRequest = fixture
       .requestsFor('/multi/v1/chat/completions')
-      .find(request => request.texts.some(text => text.includes('TAB_B')))
+      .find(request => request.texts.some((text: string) => text.includes('TAB_B')))
     expect(tabBRequest).toMatchObject({
       aborted: false,
       connectionClosedBeforeResponse: false,
@@ -487,7 +487,7 @@ async function startTranslationSessionServer() {
       }
 
       if (requestUrl.pathname === '/multi/v1/chat/completions') {
-        const tabARequest = texts.some(text => text.includes('TAB_A'))
+        const tabARequest = texts.some((text: string) => text.includes('TAB_A'))
         if (tabARequest) {
           await delay(6_000)
         } else {
@@ -503,7 +503,7 @@ async function startTranslationSessionServer() {
       }
 
       if (requestUrl.pathname === '/retry/v1/chat/completions') {
-        const containsFailOnce = texts.some(text => text.includes('FAIL_ONCE'))
+        const containsFailOnce = texts.some((text: string) => text.includes('FAIL_ONCE'))
         if (containsFailOnce && !retryRecoveryEnabled) {
           recorded.completed = true
           response.writeHead(200, { 'Content-Type': 'application/json' })

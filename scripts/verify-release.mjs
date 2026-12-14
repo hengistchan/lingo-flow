@@ -89,7 +89,6 @@ for (const browser of browsers) {
     'background.js',
     'lingoflow-content.js',
     'manifest.json',
-    'onboarding.html',
     'options.html',
     'popup.html',
   ]) {
