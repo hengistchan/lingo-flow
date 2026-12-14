@@ -53,4 +53,35 @@ describe('DOM block extraction', () => {
     const extracted = await extractBlocks(document)
     expect(extracted.some(item => item.block.sourceText.includes('Shadow DOM paragraph'))).toBe(true)
   })
+
+  it('skips icon font elements while extracting normal prose', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p style="font-family: 'Material Symbols Outlined', sans-serif">arrow_forward_ios check_circle</p>
+        <p>Normal editorial paragraph that should definitely be extracted for translation.</p>
+      </article>
+    `
+
+    const extracted = await extractBlocks(document)
+    expect(extracted).toHaveLength(1)
+    expect(extracted[0].block.sourceText).toContain('Normal editorial paragraph')
+  })
+
+  it('ignores root body/html notranslate shells while respecting nested notranslate blocks', async () => {
+    document.body.className = 'notranslate'
+    document.body.innerHTML = `
+      <article>
+        <p>Visible article paragraph inside a body with notranslate shell class.</p>
+        <p class="notranslate">Explicitly protected brand slogan that must stay skipped.</p>
+      </article>
+    `
+
+    try {
+      const extracted = await extractBlocks(document)
+      expect(extracted).toHaveLength(1)
+      expect(extracted[0].block.sourceText).toContain('Visible article paragraph')
+    } finally {
+      document.body.className = ''
+    }
+  })
 })

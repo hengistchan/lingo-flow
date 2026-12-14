@@ -80,6 +80,9 @@ abstract class BaseInsertionStrategy implements InsertionStrategy {
     translation.classList.add('lingoflow-translation')
     translation.classList.toggle('lingoflow-translation-inline', this.inlineTranslation)
     translation.classList.toggle('lingoflow-translation-block', !this.inlineTranslation)
+    if (!this.inlineTranslation && shouldContainInlineSize(plan.target)) {
+      translation.classList.add('lingoflow-translation-inline-contain')
+    }
     return translation
   }
 
@@ -273,4 +276,28 @@ export function findSafeBlockAncestor(source: HTMLElement): HTMLElement {
     current = current.parentElement
   }
   return source
+}
+
+const SHRINK_TO_FIT_DISPLAYS = new Set([
+  'inline-block',
+  'inline-flex',
+  'inline-grid',
+  'inline-table',
+  'table-cell',
+])
+
+function shouldContainInlineSize(element: HTMLElement): boolean {
+  const tag = element.tagName.toLowerCase()
+  if (tag === 'td' || tag === 'th') return true
+  const view = element.ownerDocument.defaultView
+  if (!view) return false
+  let current: HTMLElement | null = element
+  for (let depth = 0; current && depth < 16; depth++) {
+    const style = view.getComputedStyle(current)
+    if (SHRINK_TO_FIT_DISPLAYS.has(style.display) || (style.float && style.float !== 'none')) {
+      return true
+    }
+    current = current.parentElement
+  }
+  return false
 }

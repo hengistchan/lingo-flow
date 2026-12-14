@@ -1,4 +1,4 @@
-import { IGNORE_SELECTORS, INTERACTIVE_SELECTORS, isGeneratedByLingoFlow, isVisible } from './filters'
+import { createStyleCache, hasNoTranslateMarker, IGNORE_SELECTORS, INTERACTIVE_SELECTORS, isGeneratedByLingoFlow, isVisible, type StyleCache } from './filters'
 import { getSourceOnlyText } from './inline-tokenization'
 
 export const CONTENT_ROOT_SELECTORS = [
@@ -44,6 +44,7 @@ export type DiscoverContentRootsOptions = {
   excludeSelectors?: string[]
   minRootTextLength?: number
   maxSelectedRoots?: number
+  styleCache?: StyleCache
 }
 
 type RootCandidate = {
@@ -77,10 +78,12 @@ export function discoverContentRoots(
   collectCandidates(root, explicitSelectors, explicitSource, candidates)
   collectCandidates(root, GENERIC_ROOT_SELECTORS, 'generic', candidates)
 
+  const styleCache = options.styleCache ?? createStyleCache()
   const eligible: RootCandidate[] = []
   for (const candidate of candidates.values()) {
-    if (!isVisible(candidate.element)) continue
+    if (!isVisible(candidate.element, styleCache)) continue
     if (isGeneratedByLingoFlow(candidate.element)) continue
+    if (hasNoTranslateMarker(candidate.element)) continue
     if (matchesSelfOrClosest(candidate.element, excludeSelectors)) continue
     if (
       candidate.linkDensity >= 0.68 &&

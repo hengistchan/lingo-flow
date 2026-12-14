@@ -31,6 +31,9 @@ const RENDERER_STYLES = `
   display: inline;
   opacity: 0.9;
 }
+.lingoflow-translation-inline-contain {
+  contain: inline-size !important;
+}
 .lingoflow-loading {
   opacity: 0.6;
   font-style: italic;
@@ -164,7 +167,7 @@ export class PageRenderer {
     if (!strategy) return false
 
     const plan = strategy.plan(updatedBlock, binding, this.displayMode)
-    const result = strategy.apply(plan)
+    const result = withViewportAnchor(this.doc, () => strategy.apply(plan))
     this.rendered.set(block.id, { block: updatedBlock, binding, result })
     return true
   }
@@ -199,15 +202,17 @@ export class PageRenderer {
 
   setDisplayMode(mode: PageDisplayMode): void {
     this.displayMode = mode
-    for (const record of this.rendered.values()) {
-      if (!record.binding.carrierElement.isConnected) continue
-      const { hiddenSourceNodes } = applyDisplayMode({
-        mode,
-        sourceNodes: [record.binding.carrierElement],
-        insertedNodes: record.result.insertedNodes,
-      })
-      record.result.hiddenSourceNodes = hiddenSourceNodes
-    }
+    withViewportAnchor(this.doc, () => {
+      for (const record of this.rendered.values()) {
+        if (!record.binding.carrierElement.isConnected) continue
+        const { hiddenSourceNodes } = applyDisplayMode({
+          mode,
+          sourceNodes: [record.binding.carrierElement],
+          insertedNodes: record.result.insertedNodes,
+        })
+        record.result.hiddenSourceNodes = hiddenSourceNodes
+      }
+    })
   }
 
   revertBlock(blockId: string): void {
@@ -303,4 +308,43 @@ export function renderPartialTranslation(input: PartialTranslationRenderInput): 
 
 export function clearPartialTranslations(doc: Document = document): void {
   doc.querySelectorAll('[data-lingoflow-partial-translation-group]').forEach(el => el.remove())
+}
+
+function withViewportAnchor<T>(doc: Document, mutate: () => T): T {
+  const view = doc.defaultView
+  if (
+    !view ||
+    typeof doc.elementFromPoint !== 'function' ||
+    typeof view.scrollBy !== 'function' ||
+    (view.scrollY ?? 0) <= 0
+  ) {
+    return mutate()
+  }
+
+  const width = view.innerWidth || 0
+  const height = view.innerHeight || 0
+  if (width <= 0 || height <= 0) return mutate()
+
+  let anchor: Element | null = null
+  for (const ratio of [0.5, 0.33, 0.66]) {
+    const hit = doc.elementFromPoint(Math.floor(width / 2), Math.floor(height * ratio))
+    if (hit && !(hit instanceof HTMLElement && hit.dataset.lingoflowGenerated === 'true')) {
+      anchor = hit
+      break
+    }
+  }
+
+  if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
+    return mutate()
+  }
+
+  const beforeTop = anchor.getBoundingClientRect().top
+  const result = mutate()
+  if (anchor.isConnected) {
+    const delta = anchor.getBoundingClientRect().top - beforeTop
+    if (Math.abs(delta) > 0.5) {
+      view.scrollBy(0, delta)
+    }
+  }
+  return result
 }

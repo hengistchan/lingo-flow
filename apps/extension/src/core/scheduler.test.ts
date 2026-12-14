@@ -94,4 +94,46 @@ describe('TranslationScheduler', () => {
     expect(calls).toBe(1)
     expect(results).toHaveLength(0)
   })
+
+  it('pauses and retries after HTTP 429 rate_limit errors', async () => {
+    const scheduler = new TranslationScheduler({
+      maxItemsPerBatch: 1,
+      concurrency: 2,
+      maxRetries: 0,
+      retryDelayMs: 0,
+      rateLimitBaseDelayMs: 5,
+      maxRateLimitPauses: 2,
+    })
+
+    let attempts = 0
+    const executor = vi.fn(async (batch: TranslationTask[]): Promise<TranslationResult[]> => {
+      attempts += 1
+      if (attempts === 1) {
+        return batch.map(task => ({
+          taskId: task.id,
+          blockId: task.blockId,
+          status: 'failed',
+          error: { code: 'rate_limit', message: 'HTTP 429', retryable: true },
+          providerId: 'test',
+          fromCache: false,
+        }))
+      }
+      return batch.map(task => ({
+        taskId: task.id,
+        blockId: task.blockId,
+        status: 'success',
+        translatedText: `ZH:${task.sourceText}`,
+        providerId: 'test',
+        fromCache: false,
+      }))
+    })
+
+    const results = await scheduler.run([makeTask(1)], executor)
+    expect(results).toHaveLength(1)
+    expect(results[0].status).toBe('success')
+    if (results[0].status === 'success') {
+      expect(results[0].translatedText).toBe('ZH:Paragraph 1')
+    }
+    expect(attempts).toBe(2)
+  })
 })

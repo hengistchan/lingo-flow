@@ -88,10 +88,17 @@ describe('PageTranslationController & HoverTranslation', () => {
     expect(document.querySelectorAll('[data-lingoflow-translation]')).toHaveLength(3)
     expect(document.querySelector('[data-lingoflow-floating-pill="true"]')).toBeTruthy()
 
+    const resolveCallsBeforeRepeat = runtime.sendMessage.mock.calls.filter(
+      ([msg]) => msg.type === 'translation-cache/resolve',
+    ).length
     const second = await controller.translatePage({ targetLang: 'zh-Hans' })
+    const resolveCallsAfterRepeat = runtime.sendMessage.mock.calls.filter(
+      ([msg]) => msg.type === 'translation-cache/resolve',
+    ).length
     expect(second.status).toBe('done')
     expect(second.cacheHits).toBe(3)
     expect(batchCalls).toBe(1)
+    expect(resolveCallsAfterRepeat).toBe(resolveCallsBeforeRepeat)
 
     await controller.clear()
     expect(document.querySelectorAll('[data-lingoflow-translation]')).toHaveLength(0)

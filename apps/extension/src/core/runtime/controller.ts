@@ -54,6 +54,15 @@ export class PageTranslationController {
   private cacheHits = 0
   private cancelledBlocks = 0
 
+  private readonly l1Cache = new Map<string, string>()
+  private readonly maxL1CacheEntries = 1000
+  private viewportObserver: IntersectionObserver | null = null
+  private lazyElementMap = new WeakMap<Element, string>()
+  private lazyPendingIds = new Set<string>()
+  private lazyQueue: ExtractedBlock[] = []
+  private lazyFlushTimer: ReturnType<typeof setTimeout> | null = null
+  private lazySettings: PublicRuntimeSettings | null = null
+
   private mutationObserver: MutationObserver | null = null
   private mutationDebounceTimer: ReturnType<typeof setTimeout> | null = null
   private lastUrl: string
@@ -81,6 +90,7 @@ export class PageTranslationController {
   stop(): void {
     this.doc.defaultView?.removeEventListener('popstate', this.handleRouteChange)
     this.doc.defaultView?.removeEventListener('hashchange', this.handleRouteChange)
+    this.stopViewportObserver()
     this.stopDynamicObserver()
     this.pill.unmount()
   }
@@ -157,7 +167,7 @@ export class PageTranslationController {
 
     this.syncPill()
 
-    const runPromise = this.executeFullRun(sessionId, abortController.signal, settings, this.targetLang)
+    const runPromise = this.executeFullRun(sessionId, abortController.signal, settings, this.targetLang, true)
     this.activeRunPromise = runPromise
     void runPromise.finally(() => {
       if (this.activeRunPromise === runPromise) {
@@ -169,11 +179,59 @@ export class PageTranslationController {
   }
 
   async translatePage(options: TranslatePageOptions = {}): Promise<PageTranslationStatus> {
-    await this.startTranslation(options)
-    if (this.activeRunPromise) {
-      return this.activeRunPromise
+    const epoch = ++this.runEpoch
+    const settings = await this.fetchRuntimeSettings()
+    if (epoch !== this.runEpoch) {
+      return this.getStatus()
     }
-    return this.getStatus()
+    const url = this.doc.location?.href ?? ''
+    const domain = getDomain(url)
+    this.excluded = isDomainExcluded(domain, settings.excludedDomains)
+
+    if (options.displayMode) {
+      this.displayMode = options.displayMode
+      this.renderer.setDisplayMode(options.displayMode)
+    } else if (this.statusValue === 'idle') {
+      this.displayMode = settings.displayMode
+      this.renderer.setDisplayMode(settings.displayMode)
+    }
+
+    this.targetLang = options.targetLang ?? settings.targetLang
+    this.showFloatingWidget = settings.showFloatingWidget
+    this.pill.resetDismissal()
+
+    this.stopViewportObserver()
+    if (this.activeAbort) {
+      await this.cancelTranslationInternal(false, false)
+    }
+
+    const sessionId = this.nextSessionId()
+    const abortController = new AbortController()
+    this.sessionId = sessionId
+    this.activeAbort = abortController
+    this.statusValue = 'translating'
+    this.lastError = undefined
+    this.cancelledBlocks = 0
+    this.cacheHits = 0
+    this.succeededIds.clear()
+    this.failedIds.clear()
+    this.blocks.clear()
+    this.renderer.clear()
+
+    if (settings.dynamicTranslation) {
+      this.setDynamicTranslation(true)
+    }
+    this.syncPill()
+
+    const runPromise = this.executeFullRun(sessionId, abortController.signal, settings, this.targetLang, false)
+    this.activeRunPromise = runPromise
+    try {
+      return await runPromise
+    } finally {
+      if (this.activeRunPromise === runPromise) {
+        this.activeRunPromise = null
+      }
+    }
   }
 
   async retryFailed(): Promise<PageTranslationStatus> {
@@ -253,6 +311,7 @@ export class PageTranslationController {
     if (this.activeAbort) {
       await this.cancelTranslationInternal(false, false)
     }
+    this.stopViewportObserver()
     this.stopDynamicObserver()
     this.dynamicEnabled = false
     this.renderer.clear()
@@ -290,6 +349,7 @@ export class PageTranslationController {
     }
 
     if (markCancelled) {
+      this.stopViewportObserver()
       const remaining = Math.max(0, this.blocks.size - this.succeededIds.size - this.failedIds.size)
       this.cancelledBlocks = remaining
       this.statusValue = 'cancelled'
@@ -304,6 +364,7 @@ export class PageTranslationController {
     signal: AbortSignal,
     settings: PublicRuntimeSettings,
     targetLang: string,
+    lazyViewport = false,
   ): Promise<PageTranslationStatus> {
     const url = this.doc.location?.href ?? ''
     const rule = matchBuiltInSiteRule(url)
@@ -332,6 +393,28 @@ export class PageTranslationController {
     if (ordered.length === 0) {
       this.statusValue = 'done'
       this.activeAbort = null
+      this.syncPill()
+      return this.getStatus()
+    }
+
+    const canLazyObserve =
+      lazyViewport &&
+      typeof this.doc.defaultView?.IntersectionObserver === 'function'
+
+    if (canLazyObserve) {
+      const immediate = ordered.filter(item => item.block.meta.inViewport)
+      const deferred = ordered.filter(item => !item.block.meta.inViewport)
+
+      if (deferred.length > 0) {
+        this.startViewportObserver(deferred, settings)
+      }
+
+      if (immediate.length > 0) {
+        return this.executeBlocks(immediate, sessionId, signal, settings, targetLang)
+      }
+      // All blocks are currently outside initial viewport check — let IntersectionObserver drive
+      this.activeAbort = null
+      this.statusValue = 'done'
       this.syncPill()
       return this.getStatus()
     }
@@ -384,19 +467,51 @@ export class PageTranslationController {
     let pendingTasks = tasks
 
     if (settings.cacheEnabled) {
-      try {
-        const resolved = await this.sendMessage<{
-          hits: TranslationResult[]
-          misses: TranslationTask[]
-        }>({
-          type: 'translation-cache/resolve',
-          payload: { tasks },
-        })
-        if (signal.aborted || this.sessionId !== sessionId) return this.getStatus()
-        this.applyResults(resolved.hits, targetLang)
-        pendingTasks = resolved.misses
-      } catch {
-        // Proceed without cache on read error
+      // L1 per-frame memory LRU cache check (synchronous, zero IPC / zero flicker)
+      const l1Hits: TranslationResult[] = []
+      const l1Misses: TranslationTask[] = []
+      for (const task of tasks) {
+        const cachedText = this.getL1Cache(task.cacheKey)
+        if (cachedText !== undefined) {
+          l1Hits.push({
+            taskId: task.id,
+            blockId: task.blockId,
+            status: 'success',
+            translatedText: cachedText,
+            providerId: task.providerId,
+            fromCache: true,
+          })
+        } else {
+          l1Misses.push(task)
+        }
+      }
+      if (l1Hits.length > 0) {
+        this.applyResults(l1Hits, targetLang)
+        this.syncPill()
+      }
+      pendingTasks = l1Misses
+
+      if (pendingTasks.length > 0) {
+        try {
+          const resolved = await this.sendMessage<{
+            hits: TranslationResult[]
+            misses: TranslationTask[]
+          }>({
+            type: 'translation-cache/resolve',
+            payload: { tasks: pendingTasks },
+          })
+          if (signal.aborted || this.sessionId !== sessionId) return this.getStatus()
+          for (const hit of resolved.hits) {
+            if (hit.status === 'success') {
+              const matched = pendingTasks.find(t => t.id === hit.taskId)
+              if (matched) this.setL1Cache(matched.cacheKey, hit.translatedText)
+            }
+          }
+          this.applyResults(resolved.hits, targetLang)
+          pendingTasks = resolved.misses
+        } catch {
+          // Proceed without cache on read error
+        }
       }
     }
 
@@ -439,6 +554,14 @@ export class PageTranslationController {
           signal,
           onBatchComplete: batchResults => {
             if (signal.aborted || this.sessionId !== sessionId) return
+            if (settings.cacheEnabled) {
+              for (const res of batchResults) {
+                if (res.status === 'success') {
+                  const matched = pendingTasks.find(t => t.id === res.taskId)
+                  if (matched) this.setL1Cache(matched.cacheKey, res.translatedText)
+                }
+              }
+            }
             this.applyResults(batchResults, targetLang)
             this.syncPill()
           },
@@ -633,5 +756,137 @@ export class PageTranslationController {
       throw new Error(response?.error?.message ?? 'LingoFlow runtime message failed')
     }
     return response.data
+  }
+
+  private getL1Cache(key: string): string | undefined {
+    const value = this.l1Cache.get(key)
+    if (value === undefined) return undefined
+    // Refresh LRU recency
+    this.l1Cache.delete(key)
+    this.l1Cache.set(key, value)
+    return value
+  }
+
+  private setL1Cache(key: string, value: string): void {
+    if (this.l1Cache.has(key)) {
+      this.l1Cache.delete(key)
+    } else if (this.l1Cache.size >= this.maxL1CacheEntries) {
+      const oldestKey = this.l1Cache.keys().next().value
+      if (oldestKey !== undefined) {
+        this.l1Cache.delete(oldestKey)
+      }
+    }
+    this.l1Cache.set(key, value)
+  }
+
+  private startViewportObserver(entries: ExtractedBlock[], settings: PublicRuntimeSettings): void {
+    this.stopViewportObserver()
+    const ObserverCtor = this.doc.defaultView?.IntersectionObserver
+    if (typeof ObserverCtor !== 'function') return
+
+    this.lazySettings = settings
+    this.lazyElementMap = new WeakMap<Element, string>()
+    this.lazyPendingIds = new Set<string>()
+    this.lazyQueue = []
+
+    const observer = new ObserverCtor(
+      observedEntries => {
+        let queuedAny = false
+        for (const entry of observedEntries) {
+          if (!entry.isIntersecting) continue
+          const blockId = this.lazyElementMap.get(entry.target)
+          observer.unobserve(entry.target)
+          if (!blockId || !this.lazyPendingIds.has(blockId)) continue
+          this.lazyPendingIds.delete(blockId)
+          const blockEntry = this.blocks.get(blockId)
+          if (blockEntry && !this.succeededIds.has(blockId)) {
+            this.lazyQueue.push(blockEntry)
+            queuedAny = true
+          }
+        }
+
+        if (this.lazyPendingIds.size === 0) {
+          observer.disconnect()
+          if (this.viewportObserver === observer) {
+            this.viewportObserver = null
+          }
+        }
+
+        if (queuedAny) {
+          this.scheduleLazyFlush()
+        }
+      },
+      { rootMargin: '600px 0px', threshold: 0.01 },
+    )
+
+    this.viewportObserver = observer
+    for (const item of entries) {
+      this.lazyElementMap.set(item.binding.carrierElement, item.block.id)
+      this.lazyPendingIds.add(item.block.id)
+      observer.observe(item.binding.carrierElement)
+    }
+  }
+
+  private scheduleLazyFlush(): void {
+    if (this.lazyFlushTimer) return
+    this.lazyFlushTimer = setTimeout(() => {
+      this.lazyFlushTimer = null
+      void this.flushLazyQueue()
+    }, 50)
+  }
+
+  private isLazyActive(): boolean {
+    return this.statusValue !== 'idle' && this.statusValue !== 'cancelled'
+  }
+
+  private async flushLazyQueue(): Promise<void> {
+    if (this.lazyQueue.length === 0) return
+    if (!this.isLazyActive()) {
+      this.lazyQueue = []
+      return
+    }
+    if (this.activeAbort) {
+      // Wait for current in-flight batch to finish, then drain queued visible blocks
+      this.scheduleLazyFlush()
+      return
+    }
+
+    const batch = this.lazyQueue.splice(0, this.lazyQueue.length)
+    const settings = this.lazySettings ?? (await this.fetchRuntimeSettings())
+    if (!this.isLazyActive() || this.activeAbort) {
+      return
+    }
+
+    const sessionId = this.sessionId ?? this.nextSessionId()
+    const abortController = new AbortController()
+    this.sessionId = sessionId
+    this.activeAbort = abortController
+    this.statusValue = 'translating'
+    this.syncPill()
+
+    const runPromise = this.executeBlocks(batch, sessionId, abortController.signal, settings, this.targetLang)
+    this.activeRunPromise = runPromise
+    try {
+      await runPromise
+    } finally {
+      if (this.activeRunPromise === runPromise) {
+        this.activeRunPromise = null
+      }
+      if (this.lazyQueue.length > 0 && this.isLazyActive()) {
+        this.scheduleLazyFlush()
+      }
+    }
+  }
+
+  private stopViewportObserver(): void {
+    if (this.lazyFlushTimer) {
+      clearTimeout(this.lazyFlushTimer)
+      this.lazyFlushTimer = null
+    }
+    this.viewportObserver?.disconnect()
+    this.viewportObserver = null
+    this.lazyPendingIds.clear()
+    this.lazyQueue = []
+    this.lazySettings = null
   }
 }

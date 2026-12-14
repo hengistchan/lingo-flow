@@ -39,12 +39,55 @@ export const IGNORE_SELECTORS = [
   'svg',
   'canvas',
   '[contenteditable="true"]',
-  '[translate="no"]',
-  '.notranslate',
   '[data-lingoflow-ignore]',
   '[data-lingoflow-generated]',
   '[data-lingoflow-translation]',
 ]
+
+export type StyleCache = WeakMap<Element, CSSStyleDeclaration | null>
+
+export function createStyleCache(): StyleCache {
+  return new WeakMap<Element, CSSStyleDeclaration | null>()
+}
+
+export function getCachedStyle(element: Element, cache?: StyleCache): CSSStyleDeclaration | null {
+  if (cache?.has(element)) {
+    return cache.get(element) ?? null
+  }
+  const style = element.ownerDocument.defaultView?.getComputedStyle(element) ?? null
+  cache?.set(element, style)
+  return style
+}
+
+const ICON_FONT_FAMILY_PATTERN =
+  /\b(material\s*(icons|symbols)|font\s*awesome|fa-solid|fa-regular|fa-brands|ionicons|icomoon|codicon|lucide|feather|glyphicon|remixicon|bootstrap-icons)\b/i
+
+export function isIconFontElement(element: HTMLElement, styleCache?: StyleCache): boolean {
+  const style = getCachedStyle(element, styleCache)
+  const rawFamily = style?.fontFamily
+  if (!rawFamily) return false
+  const primaryFamily = rawFamily.split(',')[0]?.replace(/['"]/g, '').trim() ?? ''
+  return ICON_FONT_FAMILY_PATTERN.test(primaryFamily)
+}
+
+export function hasNoTranslateMarker(element: HTMLElement): boolean {
+  let current: HTMLElement | null = element
+  while (current) {
+    const tag = current.tagName.toLowerCase()
+    if (tag === 'html' || tag === 'body') {
+      // Ignore root-level notranslate shells commonly added by multi-language frameworks
+      break
+    }
+    if (
+      current.getAttribute('translate') === 'no' ||
+      current.classList.contains('notranslate')
+    ) {
+      return true
+    }
+    current = getComposedParent(current)
+  }
+  return false
+}
 
 export const INTERACTIVE_SELECTORS = [
   'a',
@@ -84,14 +127,13 @@ export function isInsideUIExclusion(element: HTMLElement): boolean {
   return !!element.closest(UI_EXCLUSION_SELECTORS.join(','))
 }
 
-export function isVisible(element: HTMLElement): boolean {
-  const view = element.ownerDocument.defaultView
+export function isVisible(element: HTMLElement, styleCache?: StyleCache): boolean {
   let current: HTMLElement | null = element
 
   while (current) {
     if (current.hidden || current.getAttribute('aria-hidden') === 'true') return false
 
-    const style = view?.getComputedStyle(current)
+    const style = getCachedStyle(current, styleCache)
     if (
       style?.display === 'none' ||
       style?.visibility === 'hidden' ||
