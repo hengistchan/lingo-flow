@@ -111,12 +111,33 @@ async function loadState(): Promise<void> {
     // Keep defaults in preview mode
   }
 
+  await syncActiveTab()
+}
+
+async function resolveTargetTab(): Promise<chrome.tabs.Tab | undefined> {
+  const [active] = await chrome.tabs.query({ active: true, currentWindow: true })
+  if (active && isTranslatableUrl(active.url)) {
+    return active
+  }
+  if (active?.url?.startsWith('chrome-extension://')) {
+    const tabs = await chrome.tabs.query({ currentWindow: true })
+    const translatable = tabs.filter(tab => tab.id !== undefined && isTranslatableUrl(tab.url))
+    if (translatable.length > 0) {
+      return translatable[translatable.length - 1]
+    }
+  }
+  return active
+}
+
+async function syncActiveTab(): Promise<void> {
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+    const tab = await resolveTargetTab()
     activeTabId.value = tab?.id
     activeTabUrl.value = tab?.url
     if (tab?.id !== undefined && isTranslatableUrl(tab.url)) {
       await refreshPageStatus(tab.id)
+    } else {
+      pageStatus.value = null
     }
   } catch {
     // Tabs API unavailable in standalone preview
@@ -225,7 +246,7 @@ async function handleToggleExcludeSite(): Promise<void> {
     })
     summary.value = { ...summary.value, excludedDomains: saved.excludedDomains }
 
-    if (!isExcluded.value && activeTabId.value !== undefined && hasTranslations.value) {
+    if (isExcluded.value && activeTabId.value !== undefined && hasTranslations.value) {
       pageStatus.value = await sendTabMessage<PageTranslationStatus>(activeTabId.value, {
         type: 'page/clear',
       })
@@ -271,8 +292,15 @@ function onTargetChange(event: Event): void {
   selectedTargetLang.value = (event.target as HTMLSelectElement).value
 }
 
+const handleTabActivated = () => {
+  void syncActiveTab()
+}
+
 onMounted(() => {
   void loadState()
+  if (typeof globalThis.chrome?.tabs?.onActivated?.addListener === 'function') {
+    chrome.tabs.onActivated.addListener(handleTabActivated)
+  }
   pollTimer = setInterval(() => {
     if (activeTabId.value !== undefined && pageStatus.value?.status === 'translating') {
       void refreshPageStatus(activeTabId.value)
@@ -282,6 +310,9 @@ onMounted(() => {
 
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
+  if (typeof globalThis.chrome?.tabs?.onActivated?.removeListener === 'function') {
+    chrome.tabs.onActivated.removeListener(handleTabActivated)
+  }
 })
 </script>
 
