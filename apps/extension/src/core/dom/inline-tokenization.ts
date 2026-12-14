@@ -1,4 +1,5 @@
 import { normalizeText } from '../shared'
+import { isIconFontElement } from './filters'
 import type { InlineToken, InlineTokenType } from '../types'
 
 const GENERATED_CONTENT_SELECTOR = [
@@ -37,11 +38,38 @@ export function extractInlineText(element: HTMLElement): {
 }
 
 export function prepareTextClone(element: HTMLElement): HTMLElement {
+  const liveDescendants = element.querySelectorAll('*')
+  const iconIndices: number[] = []
+  for (let i = 0; i < liveDescendants.length; i++) {
+    const el = liveDescendants[i]
+    if (el instanceof HTMLElement && isIconFontElement(el)) {
+      iconIndices.push(i)
+    }
+  }
+
   const clone = element.cloneNode(true) as HTMLElement
   if (clone.matches(GENERATED_CONTENT_SELECTOR)) {
     clone.replaceChildren()
     return clone
   }
+
+  if (iconIndices.length > 0) {
+    const cloneDescendants = clone.querySelectorAll('*')
+    for (let i = iconIndices.length - 1; i >= 0; i--) {
+      cloneDescendants[iconIndices[i]]?.remove()
+    }
+  }
+
+  // Unwrap closed ShadowRoot source slots so re-scans in translation-only mode preserve source text
+  clone.querySelectorAll('[data-lingoflow-source-slot="true"]').forEach(slotHost => {
+    const parent = slotHost.parentNode
+    if (!parent) return
+    while (slotHost.firstChild) {
+      parent.insertBefore(slotHost.firstChild, slotHost)
+    }
+    slotHost.remove()
+  })
+
   clone.querySelectorAll(GENERATED_CONTENT_SELECTOR).forEach(node => node.remove())
   if (element.tagName.toLowerCase() === 'li') {
     clone.querySelectorAll('ul, ol').forEach(node => node.remove())
@@ -50,13 +78,6 @@ export function prepareTextClone(element: HTMLElement): HTMLElement {
 }
 
 export function getSourceOnlyText(element: HTMLElement): string {
-  if (
-    element.tagName.toLowerCase() !== 'li' &&
-    !element.matches(GENERATED_CONTENT_SELECTOR) &&
-    !element.querySelector(GENERATED_CONTENT_SELECTOR)
-  ) {
-    return normalizeText(element.innerText || element.textContent || '')
-  }
   const clone = prepareTextClone(element)
   return normalizeText(clone.innerText || clone.textContent || '')
 }

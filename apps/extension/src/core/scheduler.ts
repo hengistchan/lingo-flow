@@ -115,10 +115,15 @@ export class TranslationScheduler {
 
     while (attempt <= this.maxRetries) {
       if (signal?.aborted) return []
-      const remainingPause = rateLimitState.pauseUntil - Date.now()
-      if (remainingPause > 0) {
-        await delay(remainingPause, signal)
+      let remainingPause = rateLimitState.pauseUntil - Date.now()
+      while (remainingPause > 0) {
+        const staggerMs =
+          this.concurrency > 1 && this.rateLimitBaseDelayMs > 0
+            ? Math.round(Math.random() * Math.min(250, this.rateLimitBaseDelayMs))
+            : 0
+        await delay(remainingPause + staggerMs, signal)
         if (signal?.aborted) return []
+        remainingPause = rateLimitState.pauseUntil - Date.now()
       }
 
       const attemptResults = await executor(pending, signal)
@@ -149,17 +154,22 @@ export class TranslationScheduler {
 
       if (nextPending.length === 0) break
 
-      if (hitRateLimit && rateLimitRetries < this.maxRateLimitPauses) {
+      if (hitRateLimit) {
+        if (rateLimitRetries >= this.maxRateLimitPauses) {
+          // Exhausted rate-limit pauses: do not fall through to unthrottled short retry
+          break
+        }
         rateLimitRetries += 1
-        rateLimitState.consecutiveHits += 1
-        const backoff = Math.min(
-          30_000,
-          this.rateLimitBaseDelayMs * 2 ** Math.max(0, rateLimitState.consecutiveHits - 1),
-        )
-        const jitter = Math.round(backoff * 0.1 * Math.random())
-        const pauseUntil = Date.now() + backoff + jitter
-        if (pauseUntil > rateLimitState.pauseUntil) {
-          rateLimitState.pauseUntil = pauseUntil
+        const now = Date.now()
+        // Deduplicate concurrent workers hitting the same rate-limit wave
+        if (now >= rateLimitState.pauseUntil) {
+          rateLimitState.consecutiveHits += 1
+          const backoff = Math.min(
+            30_000,
+            this.rateLimitBaseDelayMs * 2 ** Math.max(0, rateLimitState.consecutiveHits - 1),
+          )
+          const jitter = Math.round(backoff * 0.1 * Math.random())
+          rateLimitState.pauseUntil = now + backoff + jitter
         }
         pending = nextPending
         continue

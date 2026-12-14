@@ -49,6 +49,9 @@ async function handlePageMessage(
       case 'page/clear':
         hoverController.dismiss()
         return { ok: true, data: await controller.clear() }
+      case 'page/clearCache':
+        controller.clearCache()
+        return { ok: true, data: { cleared: true } }
       case 'page/status':
         return { ok: true, data: controller.getStatus() }
       case 'page/setDisplayMode':

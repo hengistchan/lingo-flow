@@ -26,13 +26,15 @@ const RENDERER_STYLES = `
   border-left: 2px solid currentColor;
   border-left-color: color-mix(in srgb, currentColor 28%, transparent);
   line-height: 1.65;
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 .lingoflow-translation-inline {
   display: inline;
   opacity: 0.9;
 }
-.lingoflow-translation-inline-contain {
-  contain: inline-size !important;
+.lingoflow-translation-table-cell[data-lingoflow-mode="bilingual"] {
+  contain: inline-size;
 }
 .lingoflow-loading {
   opacity: 0.6;
@@ -119,6 +121,7 @@ export class PageRenderer {
   }
 
   renderLoading(block: TranslationBlock, binding: BlockBinding): void {
+    if (this.displayMode === 'original') return
     if (!binding.carrierElement.isConnected) return
     this.ensureStyles(binding.shadowRoot ?? this.doc)
     this.removeLoading(block.id)
@@ -167,7 +170,7 @@ export class PageRenderer {
     if (!strategy) return false
 
     const plan = strategy.plan(updatedBlock, binding, this.displayMode)
-    const result = withViewportAnchor(this.doc, () => strategy.apply(plan))
+    const result = strategy.apply(plan)
     this.rendered.set(block.id, { block: updatedBlock, binding, result })
     return true
   }
@@ -198,6 +201,10 @@ export class PageRenderer {
         hiddenSourceNodes: [],
       },
     })
+  }
+
+  runWithViewportAnchor<T>(mutate: () => T, affectedElements?: HTMLElement[]): T {
+    return withViewportAnchor(this.doc, mutate, affectedElements)
   }
 
   setDisplayMode(mode: PageDisplayMode): void {
@@ -310,7 +317,11 @@ export function clearPartialTranslations(doc: Document = document): void {
   doc.querySelectorAll('[data-lingoflow-partial-translation-group]').forEach(el => el.remove())
 }
 
-function withViewportAnchor<T>(doc: Document, mutate: () => T): T {
+function withViewportAnchor<T>(
+  doc: Document,
+  mutate: () => T,
+  affectedElements?: HTMLElement[],
+): T {
   const view = doc.defaultView
   if (
     !view ||
@@ -325,6 +336,17 @@ function withViewportAnchor<T>(doc: Document, mutate: () => T): T {
   const height = view.innerHeight || 0
   if (width <= 0 || height <= 0) return mutate()
 
+  // Skip layout anchoring if all mutated elements are strictly below the viewport
+  if (affectedElements && affectedElements.length > 0) {
+    const anyAtOrAboveViewport = affectedElements.some(el => {
+      if (!el.isConnected || typeof el.getBoundingClientRect !== 'function') return false
+      return el.getBoundingClientRect().top <= height
+    })
+    if (!anyAtOrAboveViewport) {
+      return mutate()
+    }
+  }
+
   let anchor: Element | null = null
   for (const ratio of [0.5, 0.33, 0.66]) {
     const hit = doc.elementFromPoint(Math.floor(width / 2), Math.floor(height * ratio))
@@ -338,12 +360,20 @@ function withViewportAnchor<T>(doc: Document, mutate: () => T): T {
     return mutate()
   }
 
-  const beforeTop = anchor.getBoundingClientRect().top
+  const beforeRect = anchor.getBoundingClientRect()
+  if (beforeRect.height === 0 && beforeRect.width === 0) {
+    return mutate()
+  }
+
   const result = mutate()
   if (anchor.isConnected) {
-    const delta = anchor.getBoundingClientRect().top - beforeTop
-    if (Math.abs(delta) > 0.5) {
-      view.scrollBy(0, delta)
+    const afterRect = anchor.getBoundingClientRect()
+    // If anchor was hidden (e.g. switching to translation-only), skip compensation to avoid jumping to top=0
+    if (afterRect.height > 0 || afterRect.width > 0) {
+      const delta = afterRect.top - beforeRect.top
+      if (Math.abs(delta) > 0.5) {
+        view.scrollBy({ top: delta, behavior: 'instant' })
+      }
     }
   }
   return result

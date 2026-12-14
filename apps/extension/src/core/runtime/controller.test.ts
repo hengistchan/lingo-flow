@@ -110,4 +110,66 @@ describe('PageTranslationController & HoverTranslation', () => {
     const hit = segmentSentenceAtOffset(text, 25)
     expect(hit?.text).toBe('Second sentence under pointer.')
   })
+
+  it('invalidates L1 cache via clearCache() and does not poison L1 with fallback provider output', async () => {
+    document.body.innerHTML = `
+      <article>
+        <p>Paragraph verifying fallback provider cache isolation and explicit L1 invalidation.</p>
+      </article>
+    `
+
+    let resolveCalls = 0
+    let batchCalls = 0
+    let useFallback = true
+    const runtime = {
+      sendMessage: vi.fn(async (msg: any) => {
+        if (msg.type === 'settings/getRuntime') {
+          return { ok: true, data: RUNTIME_SETTINGS }
+        }
+        if (msg.type === 'translation-cache/resolve') {
+          resolveCalls += 1
+          return { ok: true, data: { hits: [], misses: msg.payload.tasks } }
+        }
+        if (msg.type === 'translation/translateBatch') {
+          batchCalls += 1
+          const results: TranslationResult[] = (msg.payload.tasks as TranslationTask[]).map(task => ({
+            taskId: task.id,
+            blockId: task.blockId,
+            status: 'success',
+            translatedText: useFallback ? '后备译文' : '主引擎译文',
+            providerId: useFallback ? 'fallback-provider' : task.providerId,
+            fromCache: false,
+          }))
+          return { ok: true, data: { results } }
+        }
+        return { ok: true, data: {} }
+      }),
+    }
+
+    const controller = new PageTranslationController({
+      document,
+      chromeRuntime: runtime as unknown as typeof chrome.runtime,
+    })
+
+    // First run uses fallback provider -> must NOT populate primary L1 cache
+    await controller.translatePage({ targetLang: 'zh-Hans' })
+    expect(batchCalls).toBe(1)
+
+    // Second run with primary provider -> must miss L1 and hit primary provider
+    useFallback = false
+    await controller.translatePage({ targetLang: 'zh-Hans' })
+    expect(batchCalls).toBe(2)
+
+    // Third run -> hits primary L1 cache (no new resolve/batch calls)
+    const resolvesBefore = resolveCalls
+    await controller.translatePage({ targetLang: 'zh-Hans' })
+    expect(resolveCalls).toBe(resolvesBefore)
+    expect(batchCalls).toBe(2)
+
+    // Explicit clearCache() -> forces fresh resolve + batch
+    controller.clearCache()
+    await controller.translatePage({ targetLang: 'zh-Hans' })
+    expect(resolveCalls).toBe(resolvesBefore + 1)
+    expect(batchCalls).toBe(3)
+  })
 })

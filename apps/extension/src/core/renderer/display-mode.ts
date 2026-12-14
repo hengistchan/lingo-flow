@@ -4,6 +4,15 @@ const HIDDEN_ATTR = 'data-lingoflow-source-hidden'
 const PREV_DISPLAY_ATTR = 'data-lingoflow-prev-display'
 const SLOT_ATTR = 'data-lingoflow-source-slot'
 
+const SAFE_INLINE_SLOT_TAGS = new Set([
+  'a', 'abbr', 'b', 'bdi', 'bdo', 'br', 'cite', 'code', 'data', 'del', 'dfn',
+  'em', 'i', 'ins', 'kbd', 'mark', 'q', 's', 'samp', 'small', 'span', 'strong',
+  'sub', 'sup', 'time', 'u', 'var', 'wbr',
+])
+
+const UNSAFE_NESTED_SELECTOR =
+  'ul, ol, table, div, section, article, iframe, video, audio, canvas, form, details, blockquote, pre'
+
 export type ApplyDisplayModeInput = {
   mode: PageDisplayMode
   sourceNodes: HTMLElement[]
@@ -51,22 +60,23 @@ export function applyDisplayMode(input: ApplyDisplayModeInput): {
 export function restoreSourceNodes(nodes: HTMLElement[]): void {
   for (const node of nodes) {
     unwrapClosedShadowSlots(node)
-    if (!node.hasAttribute(HIDDEN_ATTR)) continue
-    const prevDisplay = node.getAttribute(PREV_DISPLAY_ATTR) ?? ''
-    node.style.display = prevDisplay
+    if (node.hasAttribute(PREV_DISPLAY_ATTR)) {
+      const prevDisplay = node.getAttribute(PREV_DISPLAY_ATTR) ?? ''
+      node.style.display = prevDisplay
+      node.removeAttribute(PREV_DISPLAY_ATTR)
+    }
     node.removeAttribute(HIDDEN_ATTR)
-    node.removeAttribute(PREV_DISPLAY_ATTR)
   }
 }
 
 export function isSourceHidden(node: HTMLElement): boolean {
-  return node.hasAttribute(HIDDEN_ATTR) || !!node.querySelector(`[${SLOT_ATTR}="true"]`)
+  return node.hasAttribute(HIDDEN_ATTR) || !!node.querySelector(`:scope > [${SLOT_ATTR}="true"]`)
 }
 
 /**
- * Hides direct non-generated source children inside container elements (li/td/th/figcaption)
- * by parking them in the unslotted Light DOM of a closed ShadowRoot span.
- * Original DOM nodes and textContent remain intact for SPA frameworks while visually hidden.
+ * Hides safe direct source children (text nodes and pure inline elements) inside container elements
+ * (li/td/th/figcaption) by parking them in the unslotted Light DOM of a closed ShadowRoot span.
+ * Preserves nested lists, tables, block structures, and media elements untouched.
  */
 function hideContainerSourceWithClosedShadow(container: HTMLElement, insertedNodes: Node[]): boolean {
   if (container.querySelector(`:scope > [${SLOT_ATTR}="true"]`)) {
@@ -78,17 +88,20 @@ function hideContainerSourceWithClosedShadow(container: HTMLElement, insertedNod
 
   for (const child of children) {
     if (insertedNodes.includes(child)) continue
-    if (child instanceof HTMLElement) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      if (!(child.textContent ?? '').trim()) continue
+    } else if (child instanceof HTMLElement) {
       if (child.dataset.lingoflowGenerated === 'true') continue
+      if (child.getAttribute(SLOT_ATTR) === 'true') continue
       const tag = child.tagName.toLowerCase()
-      // Preserve nested lists intact inside <li>
-      if (tag === 'ul' || tag === 'ol') continue
+      if (!SAFE_INLINE_SLOT_TAGS.has(tag)) continue
+      if (child.querySelector(UNSAFE_NESTED_SELECTOR)) continue
+    } else {
+      continue
     }
-    if (child.nodeType === Node.TEXT_NODE && !(child.textContent ?? '').trim()) continue
 
     const slotHost = doc.createElement('span')
     slotHost.setAttribute(SLOT_ATTR, 'true')
-    slotHost.dataset.lingoflowGenerated = 'true'
     slotHost.style.display = 'contents'
 
     try {
@@ -102,9 +115,6 @@ function hideContainerSourceWithClosedShadow(container: HTMLElement, insertedNod
     wrappedAny = true
   }
 
-  if (wrappedAny) {
-    container.setAttribute(HIDDEN_ATTR, 'true')
-  }
   return wrappedAny
 }
 

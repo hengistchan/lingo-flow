@@ -136,4 +136,32 @@ describe('TranslationScheduler', () => {
     }
     expect(attempts).toBe(2)
   })
+
+  it('stops retrying once maxRateLimitPauses is exhausted instead of falling through to short retry', async () => {
+    const scheduler = new TranslationScheduler({
+      maxItemsPerBatch: 1,
+      concurrency: 1,
+      maxRetries: 2,
+      retryDelayMs: 1,
+      rateLimitBaseDelayMs: 2,
+      maxRateLimitPauses: 1,
+    })
+
+    let attempts = 0
+    const results = await scheduler.run([makeTask(1)], async batch => {
+      attempts += 1
+      return batch.map(task => ({
+        taskId: task.id,
+        blockId: task.blockId,
+        status: 'failed',
+        error: { code: 'rate_limit', message: 'HTTP 429', retryable: true },
+        providerId: 'test',
+        fromCache: false,
+      }))
+    })
+
+    expect(attempts).toBe(2) // initial + 1 rate-limit pause retry, no extra short retry
+    expect(results).toHaveLength(1)
+    expect(results[0].status).toBe('failed')
+  })
 })

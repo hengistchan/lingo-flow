@@ -84,4 +84,22 @@ describe('DOM block extraction', () => {
       document.body.className = ''
     }
   })
+
+  it('honors translate="yes" overrides inside translate="no" ancestors and strips inline icon spans without false-positiving Feather Bold prose', async () => {
+    document.body.innerHTML = `
+      <article>
+        <div translate="no">
+          <p translate="yes" style="font-family: 'Feather Bold', sans-serif">
+            <span style="font-family: 'Material Symbols Outlined'">check_circle</span>
+            Explicitly translatable heading inside a protected wrapper.
+          </p>
+        </div>
+      </article>
+    `
+
+    const extracted = await extractBlocks(document)
+    expect(extracted).toHaveLength(1)
+    expect(extracted[0].block.sourceText).toBe('Explicitly translatable heading inside a protected wrapper.')
+    expect(extracted[0].block.sourceText).not.toContain('check_circle')
+  })
 })

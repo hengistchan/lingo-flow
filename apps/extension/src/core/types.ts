@@ -286,6 +286,7 @@ export type ExtensionMessage =
   | { type: 'page/cancelTranslation' }
   | { type: 'page/retryFailed' }
   | { type: 'page/clear' }
+  | { type: 'page/clearCache' }
   | { type: 'page/status' }
   | { type: 'page/setDisplayMode'; payload: { mode: PageDisplayMode } }
   | { type: 'page/setDynamicTranslation'; payload: { enabled: boolean } }

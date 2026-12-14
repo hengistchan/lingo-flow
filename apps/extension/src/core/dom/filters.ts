@@ -60,7 +60,7 @@ export function getCachedStyle(element: Element, cache?: StyleCache): CSSStyleDe
 }
 
 const ICON_FONT_FAMILY_PATTERN =
-  /\b(material\s*(icons|symbols)|font\s*awesome|fa-solid|fa-regular|fa-brands|ionicons|icomoon|codicon|lucide|feather|glyphicon|remixicon|bootstrap-icons)\b/i
+  /\b(material\s*(icons|symbols)|font\s*awesome|fa-solid|fa-regular|fa-brands|ionicons|icomoon|codicon|lucide|feather-?icons?|glyphicon|remixicon|bootstrap-icons)\b/i
 
 export function isIconFontElement(element: HTMLElement, styleCache?: StyleCache): boolean {
   const style = getCachedStyle(element, styleCache)
@@ -78,10 +78,11 @@ export function hasNoTranslateMarker(element: HTMLElement): boolean {
       // Ignore root-level notranslate shells commonly added by multi-language frameworks
       break
     }
-    if (
-      current.getAttribute('translate') === 'no' ||
-      current.classList.contains('notranslate')
-    ) {
+    const translateAttr = current.getAttribute('translate')?.toLowerCase()
+    if (translateAttr === 'yes' || translateAttr === '') {
+      return false
+    }
+    if (translateAttr === 'no' || current.classList.contains('notranslate')) {
       return true
     }
     current = getComposedParent(current)

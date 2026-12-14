@@ -1,5 +1,6 @@
 import { defineBackground } from 'wxt/utils/define-background'
 import { buildTranslationCacheKey, TranslationCache } from '../src/core/cache'
+import { getDomain } from '../src/core/shared'
 import { createProviderRegistry, testProviderConnection } from '../src/core/providers'
 import {
   createPublicRuntimeSettings,
@@ -211,9 +212,11 @@ async function handleMessage(
       case 'translation-cache/clear':
         if (message.payload?.domain) {
           const removed = await cache.clearDomain(message.payload.domain)
+          void broadcastClearL1Cache(message.payload.domain)
           return { ok: true, data: { removed } }
         }
         await cache.clear()
+        void broadcastClearL1Cache()
         return { ok: true, data: { cleared: true } }
       case 'translation/translateBatch':
         return {
@@ -277,3 +280,17 @@ export default defineBackground(() => {
     })
   })
 })
+
+async function broadcastClearL1Cache(domain?: string): Promise<void> {
+  if (typeof chrome === 'undefined' || !chrome.tabs?.query || !chrome.tabs?.sendMessage) return
+  try {
+    const tabs = await chrome.tabs.query({})
+    for (const tab of tabs) {
+      if (typeof tab.id !== 'number') continue
+      if (domain && tab.url && getDomain(tab.url) !== domain) continue
+      void chrome.tabs.sendMessage(tab.id, { type: 'page/clearCache' }).catch(() => {})
+    }
+  } catch {
+    // Ignore tab broadcast failures
+  }
+}

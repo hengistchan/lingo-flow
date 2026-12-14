@@ -94,7 +94,7 @@ describe('PageRenderer & FloatingModePill', () => {
 
     const cell = document.getElementById('cell1')!
     const cellTranslation = cell.querySelector<HTMLElement>('[data-lingoflow-translation]')!
-    expect(cellTranslation.classList.contains('lingoflow-translation-inline-contain')).toBe(true)
+    expect(cellTranslation.classList.contains('lingoflow-translation-table-cell')).toBe(true)
 
     renderer.setDisplayMode('translation-only')
     const cellSlot = cell.querySelector<HTMLElement>('[data-lingoflow-source-slot="true"]')
@@ -108,5 +108,32 @@ describe('PageRenderer & FloatingModePill', () => {
 
     renderer.clear()
     expect(document.querySelectorAll('[data-lingoflow-translation]')).toHaveLength(0)
+  })
+
+  it('preserves source text on re-scan in translation-only mode, keeps inline flex display on restore, and suppresses loading in original mode', async () => {
+    document.body.innerHTML = `
+      <article>
+        <ul>
+          <li id="flex-li" style="display: flex">List item with inline flex layout that must be preserved.</li>
+        </ul>
+      </article>
+    `
+
+    const [item] = await extractBlocks(document)
+    const renderer = new PageRenderer(document)
+    renderer.renderSuccess(item.block, item.binding, '必須保留內聯 flex 佈局的列表項。', 'zh-Hans')
+
+    renderer.setDisplayMode('translation-only')
+    const rescan = await extractBlocks(document)
+    expect(rescan).toHaveLength(1)
+    expect(rescan[0].block.sourceText).toContain('List item with inline flex layout')
+
+    renderer.setDisplayMode('original')
+    expect(document.getElementById('flex-li')!.style.display).toBe('flex')
+
+    renderer.renderLoading(item.block, item.binding)
+    expect(document.querySelectorAll('.lingoflow-loading')).toHaveLength(0)
+
+    renderer.clear()
   })
 })
