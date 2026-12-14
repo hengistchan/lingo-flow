@@ -1,10 +1,16 @@
 <script setup lang="ts">
-defineProps<{
-  label: string
-  variant?: 'primary' | 'ghost' | 'danger' | 'danger-confirm' | 'stop' | 'test'
-  disabled?: boolean
-  fullWidth?: boolean
-}>()
+withDefaults(
+  defineProps<{
+    label: string
+    type?: 'button' | 'submit' | 'reset'
+    variant?: 'primary' | 'ghost' | 'danger' | 'danger-confirm' | 'stop' | 'test'
+    disabled?: boolean
+    fullWidth?: boolean
+  }>(),
+  {
+    type: 'button',
+  },
+)
 
 defineEmits<{
   click: []
@@ -13,6 +19,7 @@ defineEmits<{
 
 <template>
   <button
+    :type="type"
     :class="['lf-btn', variant && `lf-btn--${variant}`, fullWidth && 'lf-btn--full']"
     :disabled="disabled"
     @click="$emit('click')"

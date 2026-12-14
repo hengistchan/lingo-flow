@@ -31,33 +31,10 @@ function manifestVersion(versionName: string): string {
     : `${major}.${minor}.${patch}.100`
 }
 
-const alias = {
-  '@lingoflow/cache': fileURLToPath(new URL('../../packages/cache/src/index.ts', import.meta.url)),
-  '@lingoflow/dom': fileURLToPath(new URL('../../packages/dom/src/index.ts', import.meta.url)),
-  '@lingoflow/glossary': fileURLToPath(new URL('../../packages/glossary/src/index.ts', import.meta.url)),
-  '@lingoflow/providers': fileURLToPath(new URL('../../packages/providers/src/index.ts', import.meta.url)),
-  '@lingoflow/renderer': fileURLToPath(new URL('../../packages/renderer/src/index.ts', import.meta.url)),
-  '@lingoflow/runtime': fileURLToPath(new URL('../../packages/runtime/src/index.ts', import.meta.url)),
-  '@lingoflow/rules': fileURLToPath(new URL('../../packages/rules/src/index.ts', import.meta.url)),
-  '@lingoflow/scheduler': fileURLToPath(new URL('../../packages/scheduler/src/index.ts', import.meta.url)),
-  '@lingoflow/settings': fileURLToPath(new URL('../../packages/settings/src/index.ts', import.meta.url)),
-  '@lingoflow/shared': fileURLToPath(new URL('../../packages/shared/src/index.ts', import.meta.url)),
-  '@lingoflow/testkit': fileURLToPath(new URL('../../packages/testkit/src/index.ts', import.meta.url)),
-  '@lingoflow/types': fileURLToPath(new URL('../../packages/types/src/index.ts', import.meta.url)),
-}
-
 // Workaround for WXT + Vite 8 (rolldown) emitting raw Unicode noncharacters.
-//
-// WXT sets `esbuild.charset = "ascii"` for Vite 5-7, which makes esbuild emit
-// non-ASCII as \uXXXX escapes. But for Vite 8+ (rolldown/oxc-minify) it skips
-// this, and oxc-minify's constant folding converts `String.fromCharCode(65535)`
-// (used by Dexie) into the raw U+FFFF byte sequence. Chrome's extension script
-// loader rejects files containing Unicode noncharacters.
-//
-// This plugin rewrites raw U+FFFF as the equivalent ASCII source escape after
-// the build completes, preserving Dexie's range-sentinel semantics.
-// See: https://github.com/nicedoc/wxt/issues (charset gap for rolldown)
-const UNICODE_NONCHARACTER = /￿/g
+// Rewrites raw U+FFFF as the equivalent ASCII source escape after the build
+// completes, preserving Dexie's range-sentinel semantics.
+const UNICODE_NONCHARACTER = /\uffff/g
 
 function escapeUnicodeNoncharacters(browser: string) {
   function escapeDirectory(directory: string): void {
@@ -79,7 +56,6 @@ function escapeUnicodeNoncharacters(browser: string) {
   return {
     name: 'escape-unicode-noncharacters',
     closeBundle() {
-      // Vite's outDir is not directly available here; walk the known output path.
       const outDir = join(fileURLToPath(new URL('.', import.meta.url)), 'output', `${browser}-mv3`)
       escapeDirectory(outDir)
     },
@@ -127,9 +103,6 @@ export default defineConfig({
   },
   outDir: 'output',
   vite: env => ({
-    resolve: {
-      alias,
-    },
     plugins: [escapeUnicodeNoncharacters(env.browser)],
   }),
 })

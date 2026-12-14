@@ -1,5 +1,5 @@
-import { GOOGLE_FREE_TRANSLATE_ENDPOINT } from '@lingoflow/providers'
-import type { ProviderConfig } from '@lingoflow/types'
+import { GOOGLE_FREE_TRANSLATE_ENDPOINT } from './core/providers'
+import type { ProviderConfig } from './core/types'
 
 export function getProviderEndpoint(config: ProviderConfig): string {
   if (config.presetId === 'google-free-translate') return GOOGLE_FREE_TRANSLATE_ENDPOINT

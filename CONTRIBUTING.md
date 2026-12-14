@@ -37,30 +37,30 @@ pnpm package          # Build + package as distributable ZIP
 ## Project Structure
 
 ```
-apps/extension/          Chrome/Edge MV3 extension (WXT + Vue 3)
+apps/extension/            Chrome/Edge MV3 extension (WXT + Vue 3)
   entrypoints/
-    background.ts        Background service worker
-    lingoflow-content.ts Content script entrypoint
-    popup/               Popup UI
-    options/             Options/settings UI
+    background.ts          Background service worker
+    lingoflow-content.ts   Content script entrypoint
+    popup/                 Popup UI
+    options/               Streamlined 3-section Options UI
   src/
-    dev-inspector.ts     DevTools inspector bridge
-  assets/                Extension icons
-  wxt.config.ts          WXT build configuration
-packages/
-  types/                 Shared TypeScript types
-  shared/                i18n, language catalog, inline tokens, utilities
-  dom/                   DOM text block collector with content root discovery
-  renderer/              Translation rendering with insertion strategies
-  runtime/               Content script translation orchestrator
-  providers/             Azure, OpenAI-compatible, Google Free providers
-  scheduler/             Batch scheduling, retry, degradation
-  cache/                 IndexedDB translation cache (Dexie)
-  settings/              Extension settings management
-  rules/                 Page rules: built-in site rules, user rules, resolution
-  testkit/               DOM inspection test utilities
-e2e/                     Playwright E2E tests
-docs/                    Architecture, specs, and reference docs
+    core/                  Consolidated v2 core modules
+      types.ts             Shared TypeScript types
+      shared/              i18n, language catalog, inline tokens, utilities
+      settings.ts          Settings schema, v7 migration, domain exclusions
+      site-rules.ts        Lightweight built-in static site hints
+      cache.ts             IndexedDB translation cache (Dexie, LRU)
+      providers.ts         Google Free, OpenAI-compatible, Azure providers
+      scheduler.ts         Batch scheduling, retry, binary-split degradation
+      dom/                 Content-root scoring, filters, Shadow DOM extraction
+      renderer/            DOM insertion strategies, display modes, floating pill
+      runtime/             PageTranslationController & HoverTranslationController
+    ui/                    Shared Vue UI components
+  assets/                  Extension icons
+  wxt.config.ts            WXT build configuration
+e2e/                       Playwright E2E tests
+scripts/                   Release packaging & verification scripts
+docs/                      Architecture, specs, and reference docs
 ```
 
 ## Running Tests
@@ -71,7 +71,7 @@ docs/                    Architecture, specs, and reference docs
 pnpm test
 ```
 
-Unit tests use Vitest and run against the `packages/` workspace. Tests cover rules, settings, DOM collection, renderer, scheduler, cache, and provider logic.
+Unit tests use Vitest and run across `apps/extension/src/`, `apps/extension/entrypoints/`, and `scripts/`. Tests cover settings migration, DOM collection, renderer, scheduler, providers, runtime controller, and release packaging.
 
 ### E2E tests
 
@@ -89,57 +89,11 @@ E2E tests use local HTML fixtures served by a test server. To run the fixture be
 pnpm build && pnpm exec playwright test
 ```
 
-## Adding a Site Rule
-
-Built-in site rules live in `packages/rules/src/site-rules.ts`. Each rule defines URL matching, content root selectors, exclude selectors, and optional thresholds.
-
-1. Create a rule object with a stable `id`, `version: 1`, `source: 'built-in'`, and a `priority` (lower = higher precedence after default).
-2. Add `match.matches` for URL patterns and `match.selectorMatches` for DOM-based matching.
-3. Add `selectors.contentRoots` for the main content area and `selectors.excludeSelectors` for non-content areas.
-4. Add unit tests in `packages/rules/src/rules.test.ts`.
-5. Add an E2E fixture if the site has unique DOM structure.
-
 ## Adding a Provider Preset
 
-Provider presets live in `packages/providers/src/`. New providers must follow the local-first, BYOK principle: the user supplies their own API key, and the extension does not bundle or proxy credentials.
+Provider presets live in `apps/extension/src/core/providers.ts`. New providers must follow the local-first, BYOK principle: the user supplies their own API key (or local loopback endpoint), and the extension does not bundle or proxy credentials.
 
-1. Implement the provider interface with `translate()` and `testConnection()`.
-2. Register the preset with a stable ID.
-3. Add settings fields to the options UI.
-4. Add unit tests for request formatting and error handling.
-5. Do not bypass local-first/BYOK principles: no bundled keys, no proxy services, no analytics.
-
-## Debugging Page Diagnostics
-
-After translating a page:
-
-1. Open DevTools on the translated page.
-2. In the console, call `__lingoflowInspectDom()` to see the collected DOM blocks and their states.
-3. Call `__lingoflowInspectHtml()` to see the rendered HTML output.
-4. Use the extension's diagnostics feature (Options > Site Rules > Test on current page) for a structured dry-run report without calling providers.
-
-## Pull Request Checklist
-
-Before submitting a PR:
-
-- [ ] `pnpm typecheck` passes
-- [ ] `pnpm test` passes
-- [ ] `pnpm build` succeeds
-- [ ] New code has unit tests
-- [ ] No API keys or secrets in the diff
-- [ ] No generated build artifacts in the diff
-- [ ] Commit messages follow conventional format (e.g., `feat:`, `fix:`, `docs:`, `chore:`)
-- [ ] Changes are scoped to the PR's purpose
-
-## Code Style
-
-- TypeScript throughout.
-- Vue 3 Composition API with `<script setup>`.
-- No runtime dependencies beyond Vue and Dexie.
-- Prefer `textContent`/`innerText` over `innerHTML`.
-- Prefix DOM attributes with `data-lingoflow-`.
-- Prefix CSS classes with `lingoflow-`.
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the project's MIT license.
+1. Implement `TranslationProvider` with `translateBatch()`.
+2. Register the preset in `BUILT_IN_PRESETS` and `createProviderInstance()`.
+3. Add unit tests in `apps/extension/src/core/providers.test.ts`.
+4. Do not bypass local-first/BYOK principles: no bundled keys, no proxy services, no analytics.
